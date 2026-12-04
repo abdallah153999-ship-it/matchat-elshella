@@ -1,0 +1,25 @@
+{
+  "id": "./",
+  "name": "ماتشات الشلة",
+  "short_name": "ماتشات الشلة",
+  "description": "إحصائيات ماتشات الشلة: الترتيب، الماتشات، اللاعيبة والملاعب",
+  "lang": "ar",
+  "dir": "rtl",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b3f1f",
+  "theme_color": "#0b3d1e",
+  "categories": ["sports", "lifestyle"],
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "الترتيب", "url": "./?section=football&tab=standings", "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192" }] },
+    { "name": "الماتشات", "url": "./?section=football&tab=matches", "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192" }] },
+    { "name": "الدومنة", "url": "./?section=domino", "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192" }] }
+  ]
+}
