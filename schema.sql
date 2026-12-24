@@ -28,6 +28,12 @@ create policy "members read own" on public.members
   using (lower(email) = lower(coalesce(auth.jwt() ->> 'email', '')));
 -- No insert/update/delete policies: members are managed from the SQL editor only.
 
+-- Explicit API grants (needed when "Grant API access to new tables automatically" is off).
+-- RLS policies below still decide which rows each user can see or change.
+grant usage on schema public to authenticated;
+grant select on public.members to authenticated;
+grant execute on function public.my_role() to authenticated;
+
 -- ---------- Players ----------
 create table if not exists public.players (
   id          uuid primary key default gen_random_uuid(),
@@ -128,6 +134,7 @@ declare t text;
 begin
   foreach t in array array['players','pitches','matches','domino_players','domino_games','domino_sessions'] loop
     execute format('alter table public.%I enable row level security', t);
+    execute format('grant select, insert, update, delete on public.%I to authenticated', t);
     execute format('drop policy if exists "group read" on public.%I', t);
     execute format('drop policy if exists "admin insert" on public.%I', t);
     execute format('drop policy if exists "admin update" on public.%I', t);
@@ -138,6 +145,9 @@ begin
     execute format('create policy "admin delete" on public.%I for delete to authenticated using (public.my_role() = ''admin'')', t);
   end loop;
 end $$;
+
+grant execute on function public.quotes_ok(text[]) to authenticated;
+grant execute on function public.pair_ok(uuid[], uuid[]) to authenticated;
 
 -- ---------- Realtime (live updates) ----------
 do $$
