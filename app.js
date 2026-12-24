@@ -842,6 +842,17 @@ document.addEventListener('keydown', e => {
 });
 
 // ===================== Boot / auth =====================
+function loginErr(e) {
+  if (!navigator.onLine) return 'مفيش نت — اتأكد من الإنترنت وجرّب تاني';
+  const m = String(e?.message || '');
+  const wait = m.match(/after (\d+) seconds?/i);
+  if (wait) return `استنى ${wait[1]} ثانية وجرّب تاني`;
+  if (e?.status === 429 || /rate limit/i.test(m)) return 'اتبعت إيميلات كتير الساعة دي — استنى شوية وجرّب تاني';
+  if (/signups? not allowed|signup.*disabled/i.test(m)) return 'التسجيل مقفول في Supabase — لازم الأدمن يفتحه';
+  if (/invalid api key|no api key|unauthorized/i.test(m) || e?.status === 401) return 'مفتاح Supabase مش مظبوط';
+  if (/fetch|network/i.test(m)) return 'مش قادر أوصل للسيرفر — جرّب تاني';
+  return 'حصلت مشكلة، جرّب تاني' + (m ? ` (${m})` : '');
+}
 function loginScreen(sb, msg = '') {
   $('#app').innerHTML = `<div class="wrap"><header class="hdr">${CHALK}<h1>ماتشات الشلة</h1><p class="sub">الكورة مش بالكلام… الأرقام هنا هي اللي بتتكلم</p></header>
     <div class="card login"><h2 style="font-family:var(--fs-title);font-weight:400;margin:0">ادخل الملعب</h2>
@@ -855,7 +866,7 @@ function loginScreen(sb, msg = '') {
     $('#lg-go').disabled = true;
     const { error } = await sb.auth.signInWithOtp({ email, options: { emailRedirectTo: location.href.split('#')[0], shouldCreateUser: true } });
     $('#lg-go').disabled = false;
-    $('#lg-msg').textContent = error ? 'حصلت مشكلة، جرّب تاني' : 'تمام! افتح الإيميل ودوس على اللينك 📩';
+    $('#lg-msg').textContent = error ? loginErr(error) : 'تمام! افتح الإيميل ودوس على اللينك 📩';
   };
 }
 
