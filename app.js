@@ -182,7 +182,7 @@ function seedDemo() {
   ];
   const pitch = { id: uid(), name: 'ملعب النادي', area: 'مدينة نصر', type: 'خماسي', createdAt: now };
   const pitch2 = { id: uid(), name: 'ملعب الجامعة', area: 'الجيزة', type: 'خماسي', createdAt: now };
-  const L = (arr) => Object.fromEntries(arr.map(([i, t, g = 0, a = 0, pa = 0, y = 0, r = 0]) => [pl[i].id, { t, g, a, pa, y, r }]));
+  const L = (arr) => Object.fromEntries(arr.map(([i, t, g = 0, a = 0, bn = 0, y = 0, r = 0, sv = 0]) => [pl[i].id, { t, g, a, bn, sv, y, r }]));
   const d = n => { const x = new Date(); x.setDate(x.getDate() - n); return x.toISOString().slice(0, 10); };
   const matches = [
     { id: uid(), date: d(14), pitchId: pitch.id, teamA: 'فريق أ', teamB: 'فريق ب', scoreA: 5, scoreB: 3, ref: { type: 'ext', name: 'عم رجب' },
@@ -305,7 +305,7 @@ const scheduleReload = () => { clearTimeout(reloadTimer); reloadTimer = setTimeo
 
 // ===================== Stats (all derived from matches) =====================
 const matchesAsc = () => [...S.matches].sort((a, b) => (a.date === b.date ? String(a.createdAt).localeCompare(String(b.createdAt)) : String(a.date).localeCompare(String(b.date))));
-function blankStats() { return { played: 0, W: 0, D: 0, L: 0, g: 0, a: 0, pa: 0, y: 0, r: 0, motm: 0, cs: 0, refd: 0, pts: 0, winPct: 0, results: [], pitches: {} }; }
+function blankStats() { return { played: 0, W: 0, D: 0, L: 0, g: 0, a: 0, bn: 0, sv: 0, y: 0, r: 0, motm: 0, cs: 0, refd: 0, pts: 0, winPct: 0, results: [], pitches: {} }; }
 function computeStats() {
   const st = {};
   S.players.forEach(p => { st[p.id] = blankStats(); });
@@ -316,7 +316,7 @@ function computeStats() {
       const my = e.t === 'A' ? sa : sbb, opp = e.t === 'A' ? sbb : sa;
       const res = my > opp ? 'W' : my < opp ? 'L' : 'D';
       s.played++; s[res]++; s.results.push(res);
-      s.g += +e.g || 0; s.a += +e.a || 0; s.pa += +e.pa || 0; s.y += +e.y || 0; s.r += +e.r || 0;
+      s.g += +e.g || 0; s.a += +e.a || 0; s.bn += +e.bn || 0; s.sv += +e.sv || 0; s.y += +e.y || 0; s.r += +e.r || 0;
       if (opp === 0) s.cs++;
       if (m.motm === pid) s.motm++;
       if (m.pitchId) s.pitches[m.pitchId] = (s.pitches[m.pitchId] || 0) + 1;
@@ -426,7 +426,7 @@ function render() {
   </div>`;
 }
 
-const SORTS = [['pts', 'النقاط'], ['g', 'الأهداف'], ['a', 'الأسيست'], ['pa', 'البري أسيست'], ['winPct', 'نسبة الفوز'], ['motm', 'رجل الماتش']];
+const SORTS = [['pts', 'النقاط'], ['g', 'الأهداف'], ['a', 'الأسيست'], ['bn', 'البونص'], ['sv', 'الإنقاذات'], ['winPct', 'نسبة الفوز'], ['motm', 'رجل الماتش']];
 const views = {
   standings() {
     const rows = S.players.map(p => ({ p, s: statsOf(p.id) })).filter(x => x.s.played > 0);
@@ -441,14 +441,14 @@ const views = {
     rows.sort((x, y) => y.s[k] - x.s[k] || y.s.pts - x.s.pts || y.s.g - x.s.g || x.p.name.localeCompare(y.p.name, 'ar'));
     const th = (key, label) => `<th class="${k === key ? 'sorted' : ''}">${label}</th>`;
     return `<div class="leaders" style="margin-top:16px">
-        ${leader('g', 'الهدّاف', '⚽')}${leader('a', 'ملك الأسيست', '🎯')}${leader('pa', 'ملك البري أسيست', '🧠')}${leader('motm', 'أكتر رجل ماتش', '⭐')}</div>
+        ${leader('g', 'الهدّاف', '⚽')}${leader('a', 'ملك الأسيست', '🎯')}${leader('bn', 'ملك البونص', '💎')}${leader('sv', 'ملك الإنقاذات', '🧤')}${leader('motm', 'أكتر رجل ماتش', '⭐')}${leader('cs', 'أنضف شباك', '🧱')}</div>
       <div class="bar"><h2>جدول الترتيب</h2><div class="chips">${SORTS.map(([s, l]) => `<button class="chip ${k === s ? 'on' : ''}" data-sort="${s}">${l}</button>`).join('')}</div></div>
       <div class="card tbl-wrap"><table class="tbl"><thead><tr>
-        <th>#</th><th class="pl">اللاعب</th><th>لعب</th><th>ف</th><th>ت</th><th>خ</th>${th('pts', 'نقاط')}${th('winPct', 'فوز %')}${th('g', 'أهداف')}${th('a', 'أسيست')}${th('pa', 'بري أسيست')}${th('motm', 'رجل الماتش')}<th>شباك نظيفة</th>
+        <th>#</th><th class="pl">اللاعب</th><th>لعب</th><th>ف</th><th>ت</th><th>خ</th>${th('pts', 'نقاط')}${th('winPct', 'فوز %')}${th('g', 'أهداف')}${th('a', 'أسيست')}${th('bn', 'بونص')}${th('sv', 'إنقاذات')}${th('motm', 'رجل الماتش')}<th>شباك نظيفة</th>
       </tr></thead><tbody>
       ${rows.map(({ p, s }, i) => `<tr data-player="${esc(p.id)}"><td class="rank">${i + 1}</td><td class="pl"><b>${esc(p.name)}</b>${badges(p)}</td>
         <td>${s.played}</td><td>${s.W}</td><td>${s.D}</td><td>${s.L}</td><td class="num">${s.pts}</td><td>${s.winPct}%</td>
-        <td class="num">${s.g}</td><td>${s.a}</td><td>${s.pa}</td><td>${s.motm}</td><td>${s.cs}</td></tr>`).join('')}
+        <td class="num">${s.g}</td><td>${s.a}</td><td>${s.bn}</td><td>${s.sv}</td><td>${s.motm}</td><td>${s.cs}</td></tr>`).join('')}
       </tbody></table></div>`;
   },
   matches() {
@@ -516,7 +516,8 @@ function showMatch(id, keepScroll) {
       const ev = [];
       if (+e.g) ev.push(`<span>⚽ ${+e.g}</span>`);
       if (+e.a) ev.push(`<span>🎯 ${+e.a}</span>`);
-      if (+e.pa) ev.push(`<span>🧠 ${+e.pa}</span>`);
+      if (+e.bn) ev.push(`<span>💎 ${+e.bn}</span>`);
+      if (+e.sv) ev.push(`<span>🧤 ${+e.sv}</span>`);
       if (+e.y) ev.push(`<span>🟨 ${+e.y}</span>`);
       if (+e.r) ev.push(`<span>🟥 ${+e.r}</span>`);
       if (m.motm === pid) ev.push('<span class="motm-b">⭐ رجل الماتش</span>');
@@ -540,7 +541,7 @@ function showPlayer(id, keepScroll) {
   const prevScroll = keepScroll ? $('#ov')?.scrollTop : 0;
   const s = statsOf(id), age = ageOf(p.birthDate);
   const tiles = [
-    ['ماتشات', s.played], ['فوز', s.W], ['تعادل', s.D], ['خسارة', s.L], ['نسبة الفوز', s.winPct + '%'], ['أهداف', s.g], ['أسيست', s.a], ['بري أسيست', s.pa],
+    ['ماتشات', s.played], ['فوز', s.W], ['تعادل', s.D], ['خسارة', s.L], ['نسبة الفوز', s.winPct + '%'], ['أهداف', s.g], ['أسيست', s.a], ['بونص', s.bn], ['إنقاذات', s.sv],
     ['أهداف/ماتش', s.gpm.toFixed(2)], ['G+A', s.g + s.a], ['رجل الماتش', s.motm], ['شباك نظيفة', s.cs], ['كروت صفرا', s.y], ['كروت حمرا', s.r], ['ماتشات حكّمها', s.refd], ['النقاط', s.pts],
   ];
   const fav = s.favPitch ? pitchById(s.favPitch.id) : null;
@@ -775,7 +776,7 @@ function matchForm(id) {
   };
   ['#mf-sa', '#mf-sb'].forEach(s => { $(s).oninput = () => { scoreTouched = true; autoScore(); }; });
 
-  const statFields = [['g', 'أهداف'], ['a', 'أسيست'], ['pa', 'بري أسيست'], ['y', 'صفرا'], ['r', 'حمرا']];
+  const statFields = [['g', 'أهداف'], ['a', 'أسيست'], ['bn', 'بونص'], ['sv', 'إنقاذات'], ['y', 'صفرا'], ['r', 'حمرا']];
   const drawLu = () => {
     const box = $('#mf-lu'); if (!box) return;
     box.innerHTML = footballers().map(p => {
@@ -794,7 +795,7 @@ function matchForm(id) {
     luBox.addEventListener('click', e => {
       const b = e.target.closest('[data-t]'); if (!b) return;
       const pid = b.closest('[data-pid]').dataset.pid, t = b.dataset.t;
-      if (!t) { delete lu[pid]; if (motm === pid) motm = ''; } else lu[pid] = { g: 0, a: 0, pa: 0, y: 0, r: 0, ...(lu[pid] || {}), t };
+      if (!t) { delete lu[pid]; if (motm === pid) motm = ''; } else lu[pid] = { g: 0, a: 0, bn: 0, sv: 0, y: 0, r: 0, ...(lu[pid] || {}), t };
       drawLu(); autoScore();
     });
     luBox.addEventListener('input', e => {
@@ -816,7 +817,7 @@ function matchForm(id) {
     if (refObj.type === 'player' && lu[refObj.id]) return toast('الحكم مينفعش يبقى لاعب في نفس الماتش', 'err');
     const lineup = { ...orphans };
     for (const [pid, e] of Object.entries(lu)) {
-      lineup[pid] = { t: e.t === 'B' ? 'B' : 'A', g: clampInt(e.g, 0, 50), a: clampInt(e.a, 0, 50), pa: clampInt(e.pa, 0, 50), y: clampInt(e.y, 0, 2), r: clampInt(e.r, 0, 1) };
+      lineup[pid] = { t: e.t === 'B' ? 'B' : 'A', g: clampInt(e.g, 0, 50), a: clampInt(e.a, 0, 50), bn: clampInt(e.bn, 0, 50), sv: clampInt(e.sv, 0, 50), y: clampInt(e.y, 0, 2), r: clampInt(e.r, 0, 1) };
     }
     const pitchId = $('#mf-pitch').value;
     const row = {

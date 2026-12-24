@@ -1,5 +1,5 @@
 /* ماتشات الشلة — service worker: installable app + works offline */
-const VERSION = 'matchat-v7';
+const VERSION = 'matchat-v8';
 const SHELL = [
   './', './index.html', './styles.css', './app.js', './domino.js', './vendor/html-to-image.js', './vendor/supabase.js', './config.js', './manifest.webmanifest',
   './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png', './icons/apple-touch-icon.png', './icons/favicon-32.png',

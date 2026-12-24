@@ -83,7 +83,7 @@ input,select,textarea{font-size:16px}
 .empty .big{font-size:44px;display:block;margin-bottom:6px}
 
 /* Leaders */
-.leaders{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:16px}
+.leaders{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:16px}
 .leader{padding:12px;text-align:center;cursor:pointer}
 .leader .lbl{font-size:13px;color:var(--muted);font-weight:700}
 .leader .nm{font-weight:800;margin:4px 0 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -193,7 +193,7 @@ input[type=color].in{padding:4px;height:44px;cursor:pointer}
 .seg button + button{border-inline-start:1px solid var(--line)}
 .seg button.on{background:var(--gold);color:#1a1300}
 .seg button.on.b{background:#78beff;color:#06223b}
-.lu-stats{display:grid;grid-template-columns:repeat(5,1fr) auto;gap:6px;margin-top:8px;align-items:end}
+.lu-stats{display:grid;grid-template-columns:repeat(6,1fr) auto;gap:6px;margin-top:8px;align-items:end}
 .lu-stats label{display:flex;flex-direction:column;align-items:center;font-size:11px;color:var(--muted);font-weight:700;gap:2px}
 .lu-stats input[type=number]{width:100%;min-height:44px;text-align:center;padding:0 2px;border-radius:10px;border:1px solid var(--line);background:rgba(0,0,0,.3)}
 .lu-stats .motm{flex-direction:column}

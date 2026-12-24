@@ -76,7 +76,7 @@ create table if not exists public.matches (
   "scoreA"    int  not null default 0 check ("scoreA" between 0 and 99),
   "scoreB"    int  not null default 0 check ("scoreB" between 0 and 99),
   ref         jsonb not null default '{"type":"none"}'::jsonb,
-  lineup      jsonb not null default '{}'::jsonb,  -- playerId -> {t,g,a,pa,y,r}
+  lineup      jsonb not null default '{}'::jsonb,  -- playerId -> {t,g,a,bn,sv,y,r}
   motm        uuid,
   "createdAt" timestamptz not null default now()
 );
