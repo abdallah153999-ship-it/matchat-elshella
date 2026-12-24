@@ -426,19 +426,21 @@ function render() {
   </div>`;
 }
 
+// Tie-break: when two players are equal on the compared stat, the captain goes first.
+const capFirst = (x, y) => (y.p.cap ? 1 : 0) - (x.p.cap ? 1 : 0);
 const SORTS = [['pts', 'النقاط'], ['g', 'الأهداف'], ['a', 'الأسيست'], ['bn', 'البونص'], ['sv', 'الإنقاذات'], ['winPct', 'نسبة الفوز'], ['motm', 'رجل الماتش']];
 const views = {
   standings() {
     const rows = S.players.map(p => ({ p, s: statsOf(p.id) })).filter(x => x.s.played > 0);
     if (!rows.length) return empty('🏆', 'لسه مفيش ماتشات متسجلة… أول ماتش هيحرّك الجدول');
     const leader = (key, label, icon) => {
-      const best = [...rows].sort((x, y) => y.s[key] - x.s[key] || y.s.pts - x.s.pts)[0];
+      const best = [...rows].sort((x, y) => y.s[key] - x.s[key] || capFirst(x, y) || y.s.pts - x.s.pts)[0];
       const ok = best && best.s[key] > 0;
       return `<div class="card leader" ${ok ? `data-player="${esc(best.p.id)}"` : ''}><div class="ic">${icon}</div><div class="lbl">${label}</div>
         <div class="val">${ok ? best.s[key] : '—'}</div><div class="nm">${ok ? esc(best.p.name) : 'لسه'}</div></div>`;
     };
     const k = S.sort;
-    rows.sort((x, y) => y.s[k] - x.s[k] || y.s.pts - x.s.pts || y.s.g - x.s.g || x.p.name.localeCompare(y.p.name, 'ar'));
+    rows.sort((x, y) => y.s[k] - x.s[k] || capFirst(x, y) || y.s.pts - x.s.pts || y.s.g - x.s.g || x.p.name.localeCompare(y.p.name, 'ar'));
     const th = (key, label) => `<th class="${k === key ? 'sorted' : ''}">${label}</th>`;
     return `<div class="leaders" style="margin-top:16px">
         ${leader('g', 'الهدّاف', '⚽')}${leader('a', 'ملك الأسيست', '🎯')}${leader('bn', 'ملك البونص', '💎')}${leader('sv', 'ملك الإنقاذات', '🧤')}${leader('motm', 'أكتر رجل ماتش', '⭐')}${leader('cs', 'أنضف شباك', '🧱')}</div>
