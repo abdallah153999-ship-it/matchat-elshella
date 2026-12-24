@@ -406,3 +406,16 @@ table.tbl.dtbl{min-width:0}
 .r-preview p{margin:6px 0 0}
 .r-gap{height:18px;border-bottom:1px dashed var(--line);margin-bottom:18px}
 .receipt .deleted{color:#777}
+
+/* ---------- Group members & join requests ---------- */
+.muted{color:var(--muted)}
+.reqdot{display:inline-grid;place-items:center;min-width:18px;height:18px;padding:0 5px;margin-inline-start:5px;border-radius:9px;background:#e53935;color:#fff;font-size:11px;font-weight:800;line-height:1}
+.msec{margin:14px 0 6px;font-size:15px;display:flex;align-items:center}
+.msec:first-child{margin-top:0}
+.mrow{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 12px;margin:6px 0;border-radius:12px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.08)}
+.mrow.req{border-color:rgba(245,197,24,.45);background:rgba(245,197,24,.08)}
+.minfo{display:flex;flex-direction:column;gap:2px;min-width:0}
+.minfo span{font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right}
+.waitball{font-size:42px;margin:14px 0 4px;animation:waitb 1.1s ease-in-out infinite}
+@keyframes waitb{0%,100%{transform:translateY(0)}50%{transform:translateY(-14px)}}
+@media (prefers-reduced-motion:reduce){.waitball{animation:none}}

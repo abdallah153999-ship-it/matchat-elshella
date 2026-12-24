@@ -232,6 +232,10 @@ function makeSupaStore(sb, role, email) {
         const res = await Promise.all(tables.map(x => sb.from(x).select('*')));
         res.forEach(chk);
         const data = Object.fromEntries(tables.map((t, i) => [t, res[i].data]));
+        if (role === 'admin') {
+          const [m, r] = await Promise.all([sb.from('members').select('*'), sb.from('join_requests').select('*')]);
+          data.members = m.error ? [] : m.data; data.join_requests = r.error ? [] : r.data;
+        }
         try { localStorage.setItem(OFFLINE_KEY, JSON.stringify({ email, role, data })); } catch { }
         return data;
       } catch (e) {
@@ -244,10 +248,18 @@ function makeSupaStore(sb, role, email) {
     async remove(table, id) { if (role !== 'admin') throw { code: '42501' }; chk(await sb.from(table).delete().eq('id', id)); },
     onChange(cb) {
       const ch = sb.channel('matchat-live');
-      ['players', 'pitches', 'matches', 'domino_players', 'domino_games', 'domino_sessions'].forEach(t => ch.on('postgres_changes', { event: '*', schema: 'public', table: t }, cb));
+      ['players', 'pitches', 'matches', 'domino_players', 'domino_games', 'domino_sessions', ...(role === 'admin' ? ['members', 'join_requests'] : [])].forEach(t => ch.on('postgres_changes', { event: '*', schema: 'public', table: t }, cb));
       ch.subscribe();
     },
     async signOut() { await sb.auth.signOut(); location.reload(); },
+    async acceptRequest(mail, newRole) {
+      if (role !== 'admin') throw { code: '42501' };
+      chk(await sb.from('members').upsert({ email: mail, role: newRole }));
+      chk(await sb.from('join_requests').delete().eq('email', mail));
+    },
+    async rejectRequest(mail) { if (role !== 'admin') throw { code: '42501' }; chk(await sb.from('join_requests').delete().eq('email', mail)); },
+    async setMemberRole(mail, newRole) { if (role !== 'admin') throw { code: '42501' }; chk(await sb.from('members').update({ role: newRole }).eq('email', mail)); },
+    async removeMember(mail) { if (role !== 'admin') throw { code: '42501' }; chk(await sb.from('members').delete().eq('email', mail)); },
   };
 }
 
@@ -256,6 +268,7 @@ let store = null;
 const S = {
   players: [], pitches: [], matches: [], tab: 'standings', sort: 'pts', stats: {},
   section: 'football', dplayers: [], dgames: [], dsessions: [], dtab: 'standings', dsort: 'W', psort: 'games', h2h: ['', ''],
+  members: [], requests: [],
 };
 try { if (localStorage.getItem('matchat-section') === 'domino') S.section = 'domino'; } catch { }
 const isAdmin = () => store?.role === 'admin';
@@ -273,6 +286,11 @@ async function reload() {
     S.dplayers = (d.domino_players || []).map(normDPlayer).sort((a, b) => a.name.localeCompare(b.name, 'ar'));
     S.dgames = (d.domino_games || []).filter(g => Array.isArray(g.pairA) && Array.isArray(g.pairB));
     S.dsessions = d.domino_sessions || [];
+    const before = S.requests.length, first = !S._loaded;
+    S.members = (d.members || []).slice().sort((a, b) => (a.role === b.role ? a.email.localeCompare(b.email) : a.role === 'admin' ? -1 : 1));
+    S.requests = (d.join_requests || []).slice().sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+    S._loaded = true;
+    if (!first && S.requests.length > before) toast('🔔 فيه طلب انضمام جديد');
     computeStats();
     computeDomino();
     render();
@@ -387,7 +405,7 @@ function render() {
   const top = store.mode === 'demo'
     ? `<div class="topbar"><span>وضع تجريبي (البيانات على الجهاز ده بس)</span>
         <span class="row" style="gap:6px">${installBtn()}<button class="btn small" data-act="demo-role">${isAdmin() ? 'جرّب كمشاهد' : 'رجوع كأدمن'}</button></span></div>`
-    : `<div class="topbar"><span class="who">${esc(store.email)}</span><span class="row" style="gap:6px">${installBtn()}<button class="btn small ghost" data-act="signout">خروج</button></span></div>`;
+    : `<div class="topbar"><span class="who">${esc(store.email)}</span><span class="row" style="gap:6px">${installBtn()}${isAdmin() ? `<button class="btn small" data-act="members">👥 الشلة${S.requests.length ? `<span class="reqdot">${S.requests.length}</span>` : ''}</button>` : ''}<button class="btn small ghost" data-act="signout">خروج</button></span></div>`;
   $('#app').innerHTML = `<div class="wrap">
     ${top}
     <header class="hdr ${dom ? 'felt' : ''}">${dom ? DOMINO_DECO : CHALK}
@@ -479,6 +497,7 @@ function playerCard(p) {
 function refreshModal() {
   if (!modalCtx) return;
   if (dominoRefresh(modalCtx)) return;
+  if (modalCtx.kind === 'members') return showMembers(true);
   if (modalCtx.kind === 'match') { if (S.matches.some(m => m.id === modalCtx.id)) showMatch(modalCtx.id, true); else closeModal(); }
   if (modalCtx.kind === 'player') { if (playerById(modalCtx.id)) showPlayer(modalCtx.id, true); else closeModal(); }
 }
@@ -824,6 +843,7 @@ document.addEventListener('click', e => {
   if (act === 'new-player') return playerForm();
   if (act === 'new-pitch') return pitchForm();
   if (act === 'signout') return store.signOut();
+  if (act === 'members') return showMembers();
   if (act === 'install') return installApp();
   if (act === 'demo-role') return store.setRole(isAdmin() ? 'viewer' : 'admin');
   let el;
@@ -842,6 +862,67 @@ document.addEventListener('keydown', e => {
 });
 
 // ===================== Boot / auth =====================
+// ===================== Group members & join requests (admin) =====================
+function showMembers(keep) {
+  if (!isAdmin() || store.mode !== 'supabase') return;
+  const sc = keep ? $('.modal-b')?.scrollTop : 0;
+  const me = store.email.toLowerCase();
+  const reqs = S.requests.length
+    ? S.requests.map(r => `<div class="mrow req"><div class="minfo"><b>${esc(r.name || 'من غير اسم')}</b><span dir="ltr">${esc(r.email)}</span></div>
+        <div class="row" style="gap:6px;flex-wrap:wrap"><button class="btn small gold" data-accept="${esc(r.email)}" data-role="viewer">قبول</button>
+        <button class="btn small" data-accept="${esc(r.email)}" data-role="admin">قبول أدمن</button>
+        <button class="btn small danger" data-reject="${esc(r.email)}">رفض</button></div></div>`).join('')
+    : '<p class="muted" style="margin:6px 0">مفيش طلبات دلوقتي</p>';
+  const mems = S.members.map(m => {
+    const self = m.email.toLowerCase() === me;
+    return `<div class="mrow"><div class="minfo"><b>${m.role === 'admin' ? '🎖️ أدمن' : '👀 مشاهد'}${self ? ' (إنت)' : ''}</b><span dir="ltr">${esc(m.email)}</span></div>
+      ${self ? '' : `<div class="row" style="gap:6px"><button class="btn small" data-mrole="${esc(m.email)}" data-role="${m.role === 'admin' ? 'viewer' : 'admin'}">${m.role === 'admin' ? 'خليه مشاهد' : 'خليه أدمن'}</button>
+      <button class="btn small danger" data-mremove="${esc(m.email)}">شيل</button></div>`}</div>`;
+  }).join('');
+  openModal('👥 الشلة', `<h4 class="msec">طلبات الانضمام ${S.requests.length ? `<span class="reqdot">${S.requests.length}</span>` : ''}</h4>${reqs}
+    <h4 class="msec">الأعضاء (${S.members.length})</h4>${mems}
+    <p class="muted" style="font-size:12px;margin-top:12px">ابعت لينك الأبلكيشن لأي حد، ولما يدخل بإيميله هيوصلك طلب هنا.</p>`, '', { kind: 'members' });
+  if (keep && $('.modal-b')) $('.modal-b').scrollTop = sc;
+}
+async function memberAction(fn, okMsg) {
+  try { await fn(); toast(okMsg); await reload(); } catch (e) { console.error(e); toast(errMsg(e), 'err'); }
+}
+document.addEventListener('click', async e => {
+  const t = e.target; let el;
+  if ((el = t.closest('[data-accept]'))) { const r = el.dataset.role === 'admin' ? 'admin' : 'viewer'; el.disabled = true; return memberAction(() => store.acceptRequest(el.dataset.accept, r), r === 'admin' ? 'اتقبل كأدمن ✅' : 'اتقبل ✅ هيفتح عنده دلوقتي'); }
+  if ((el = t.closest('[data-reject]'))) { if (await confirmBox('ترفض الطلب ده؟', 'رفض')) memberAction(() => store.rejectRequest(el.dataset.reject), 'الطلب اترفض'); return; }
+  if ((el = t.closest('[data-mrole]'))) { const r = el.dataset.role === 'admin' ? 'admin' : 'viewer'; return memberAction(() => store.setMemberRole(el.dataset.mrole, r), 'اتغيّر ✅'); }
+  if ((el = t.closest('[data-mremove]'))) { if (await confirmBox('تشيله من الشلة؟ مش هيقدر يفتح الأبلكيشن تاني غير لو قبلته من جديد', 'شيل')) memberAction(() => store.removeMember(el.dataset.mremove), 'اتشال من الشلة'); return; }
+});
+
+// Signed in, but not a member yet: send a join request and wait for an admin
+async function pendingScreen(sb, email) {
+  const shell = inner => { $('#app').innerHTML = `<div class="wrap"><header class="hdr">${CHALK}<h1>ماتشات الشلة</h1><p class="sub">الكورة مش بالكلام… الأرقام هنا هي اللي بتتكلم</p></header>
+    <div class="card login">${inner}<p class="muted" dir="ltr" style="font-size:12px;margin-top:14px">${esc(email)}</p><button class="btn small ghost" id="so">خروج</button></div></div>`;
+    $('#so').onclick = async () => { await sb.auth.signOut(); location.reload(); }; };
+  const waiting = () => {
+    shell(`<h2 style="font-family:var(--fs-title);font-weight:400;margin:0">طلبك اتبعت ✅</h2><p>أول ما الكابتن يقبلك، الأبلكيشن هيفتح لوحده… سيب الصفحة مفتوحة أو ارجعلها بعدين</p><div class="waitball">⚽</div>`);
+    const check = async () => { const { data } = await sb.rpc('my_role'); if (data) location.reload(); };
+    sb.channel('matchat-wait').on('postgres_changes', { event: '*', schema: 'public', table: 'members' }, check).subscribe();
+    setInterval(check, 8000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
+  };
+  const { data: mine } = await sb.from('join_requests').select('email').maybeSingle();
+  if (mine) return waiting();
+  shell(`<h2 style="font-family:var(--fs-title);font-weight:400;margin:0">لسه مش في الشلة</h2>
+    <p>اكتب اسمك وابعت طلب للكابتن، وأول ما يقبلك هتدخل على طول</p>
+    <input class="in" id="rq-name" maxlength="40" placeholder="اسمك (اللي الشلة عارفينك بيه)" autocomplete="name">
+    <button class="btn gold" id="rq-go" style="width:100%;margin-top:10px">ابعت طلب انضمام</button><p id="rq-msg"></p>`);
+  $('#rq-go').onclick = async () => {
+    const name = $('#rq-name').value.trim().slice(0, 40);
+    if (!name) return toast('اكتب اسمك عشان الكابتن يعرفك', 'err');
+    $('#rq-go').disabled = true;
+    const { error } = await sb.from('join_requests').insert({ email, name });
+    if (error && error.code !== '23505') { $('#rq-go').disabled = false; $('#rq-msg').textContent = 'حصلت مشكلة، جرّب تاني'; console.error(error); return; }
+    waiting();
+  };
+}
+
 function loginErr(e) {
   if (!navigator.onLine) return 'مفيش نت — اتأكد من الإنترنت وجرّب تاني';
   const m = String(e?.message || '');
@@ -879,14 +960,12 @@ async function boot() {
     sb.auth.onAuthStateChange((ev) => { if (ev === 'SIGNED_IN' && !store) location.reload(); if (ev === 'SIGNED_OUT') location.reload(); });
     if (!session) return loginScreen(sb);
     const email = session.user.email || '';
-    let { data: mem, error } = await sb.from('members').select('role').maybeSingle();
+    let { data: myRole, error } = await sb.rpc('my_role');
+    let mem = myRole ? { role: myRole } : null;
     if (error && readOffline(email)?.role) { mem = { role: readOffline(email).role }; error = null; }
     if (!error && mem) { try { const c = JSON.parse(localStorage.getItem(OFFLINE_KEY)) || {}; if (c.email !== email) c.data = null; localStorage.setItem(OFFLINE_KEY, JSON.stringify({ ...c, email, role: mem.role })); } catch { } }
-    if (error || !mem) {
-      $('#app').innerHTML = `<div class="center-msg"><div><p>الإيميل ده (${esc(email)}) مش متسجل في الشلة.<br>كلّم الكابتن يضيفك.</p><button class="btn" id="so">خروج</button></div></div>`;
-      $('#so').onclick = async () => { await sb.auth.signOut(); location.reload(); };
-      return;
-    }
+    if (error) { $('#app').innerHTML = '<div class="center-msg">مش قادر أوصل للسيرفر — اتأكد من النت واعمل ريفريش</div>'; return; }
+    if (!mem) return pendingScreen(sb, email);
     store = makeSupaStore(sb, mem.role === 'admin' ? 'admin' : 'viewer', email);
   } else {
     store = makeLocalStore();
