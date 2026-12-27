@@ -419,3 +419,22 @@ table.tbl.dtbl{min-width:0}
 .waitball{font-size:42px;margin:14px 0 4px;animation:waitb 1.1s ease-in-out infinite}
 @keyframes waitb{0%,100%{transform:translateY(0)}50%{transform:translateY(-14px)}}
 @media (prefers-reduced-motion:reduce){.waitball{animation:none}}
+
+/* ---------- Player rating ---------- */
+.rt{display:inline-grid;place-items:center;min-width:36px;height:24px;padding:0 6px;border-radius:7px;font-weight:800;font-size:13px;color:#fff;direction:ltr;font-variant-numeric:tabular-nums;vertical-align:middle}
+.rt.big{min-width:64px;height:44px;font-size:24px;border-radius:12px}
+.rt.r-elite{background:#1565c0;box-shadow:0 0 0 1px #64b5f6 inset}
+.rt.r-good{background:#2e7d32}
+.rt.r-ok{background:#c79100;color:#1a1300}
+.rt.r-bad{background:#c62828}
+.rt.r-none{background:rgba(255,255,255,.12);color:var(--muted)}
+.rtbanner{display:flex;align-items:center;justify-content:center;gap:12px;margin-top:14px;padding:12px;border-radius:14px;background:var(--glass);border:1px solid var(--line)}
+.rtbanner > div{display:flex;flex-direction:column;gap:2px}
+.rtbanner b{font-size:16px}
+.linkbtn{background:none;border:0;padding:0;color:var(--gold);font:inherit;text-decoration:underline;cursor:pointer}
+table.tbl.rtinfo{min-width:0;width:100%;margin:10px 0}
+.rtinfo tr{cursor:default}
+.rtinfo td{padding:7px 10px;text-align:right}
+.rtinfo td.num{text-align:left;font-weight:800}
+.bar h2 .btn{vertical-align:middle;margin-inline-start:6px;font-family:inherit}
+.lp .nm .rt{margin-inline-end:4px}

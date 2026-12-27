@@ -266,7 +266,7 @@ function makeSupaStore(sb, role, email) {
 // ===================== State =====================
 let store = null;
 const S = {
-  players: [], pitches: [], matches: [], tab: 'standings', sort: 'pts', stats: {},
+  players: [], pitches: [], matches: [], tab: 'standings', sort: 'rating', stats: {},
   section: 'football', dplayers: [], dgames: [], dsessions: [], dtab: 'standings', dsort: 'W', psort: 'games', h2h: ['', ''],
   members: [], requests: [],
 };
@@ -303,9 +303,52 @@ function normPlayer(p) {
 let reloadTimer;
 const scheduleReload = () => { clearTimeout(reloadTimer); reloadTimer = setTimeout(reload, 250); };
 
+// ===================== Player rating (0–10, like football apps) =====================
+// Every player starts a match at 6.0, then gains or loses points for what happened in it.
+const RATING = {
+  base: 6.0,
+  win: 1.0, draw: 0.3, loss: -0.5,   // match result
+  gdStep: 0.1, gdCap: 0.5,           // + / − per goal of difference, capped
+  goal: 0.6, assist: 0.45, bonus: 0.35, save: 0.2,
+  csGK: 1.0, cs: 0.4,                // clean sheet: goalkeeper / everyone else
+  motm: 0.5, yellow: -0.3, red: -1.0,
+  min: 1, max: 10,
+  prior: 2,                          // overall rating = average, pulled toward 6.0 as if 2 extra matches at 6.0
+};
+const r1 = x => Math.round(x * 10) / 10;
+function matchRating(e, my, opp, isMotm, isGK) {
+  const R = RATING;
+  let r = R.base + (my > opp ? R.win : my < opp ? R.loss : R.draw);
+  r += Math.max(-R.gdCap, Math.min(R.gdCap, (my - opp) * R.gdStep));
+  r += (+e.g || 0) * R.goal + (+e.a || 0) * R.assist + (+e.bn || 0) * R.bonus + (+e.sv || 0) * R.save;
+  if (opp === 0) r += isGK ? R.csGK : R.cs;
+  if (isMotm) r += R.motm;
+  r += (+e.y || 0) * R.yellow + (+e.r || 0) * R.red;
+  return r1(Math.max(R.min, Math.min(R.max, r)));
+}
+function ratingOf(m, pid) {
+  const e = m.lineup?.[pid]; if (!e || (e.t !== 'A' && e.t !== 'B')) return null;
+  const sa = +m.scoreA || 0, sbb = +m.scoreB || 0;
+  return matchRating(e, e.t === 'A' ? sa : sbb, e.t === 'A' ? sbb : sa, m.motm === pid, playerById(pid)?.pos1 === 'GK');
+}
+const rtClass = v => (v >= 8 ? 'r-elite' : v >= 7 ? 'r-good' : v >= 6 ? 'r-ok' : 'r-bad');
+const rtChip = (v, big) => (v == null ? '<span class="rt r-none">—</span>' : `<span class="rt ${rtClass(v)}${big ? ' big' : ''}">${v.toFixed(1)}</span>`);
+function showRatingInfo() {
+  const R = RATING, row = (l, v) => `<tr><td>${l}</td><td class="num" dir="ltr">${v > 0 ? '+' : ''}${v}</td></tr>`;
+  openModal('إزاي الريت بيتحسب؟', `<p>كل لاعب بيبدأ الماتش بـ <b>${R.base.toFixed(1)}</b> وبيزيد أو يقل حسب اللي عمله، والريت بيفضل بين ${R.min} و ${R.max}.</p>
+    <table class="tbl rtinfo"><tbody>
+      ${row('فوز', R.win)}${row('تعادل', R.draw)}${row('خسارة', R.loss)}
+      <tr><td>فرق الأجوان (لكل جون، لحد ±${R.gdCap})</td><td class="num" dir="ltr">±${R.gdStep}</td></tr>
+      ${row('جون', R.goal)}${row('أسيست', R.assist)}${row('بونص', R.bonus)}${row('إنقاذ', R.save)}
+      ${row('شباك نظيفة — حارس', R.csGK)}${row('شباك نظيفة — باقي الفريق', R.cs)}
+      ${row('رجل الماتش', R.motm)}${row('كارت أصفر', R.yellow)}${row('كارت أحمر', R.red)}
+    </tbody></table>
+    <p class="muted" style="font-size:13px">ريت اللاعب العام = متوسط ريتاته في كل الماتشات، بس بيتسحب شوية ناحية ${R.base.toFixed(1)} لحد ما يلعب كام ماتش، عشان محدش يتصدر بماتش واحد حلو. كل ما يلعب أكتر، الريت بيعبّر عن مستواه الحقيقي أكتر.</p>`);
+}
+
 // ===================== Stats (all derived from matches) =====================
 const matchesAsc = () => [...S.matches].sort((a, b) => (a.date === b.date ? String(a.createdAt).localeCompare(String(b.createdAt)) : String(a.date).localeCompare(String(b.date))));
-function blankStats() { return { played: 0, W: 0, D: 0, L: 0, g: 0, a: 0, bn: 0, sv: 0, y: 0, r: 0, motm: 0, cs: 0, refd: 0, pts: 0, winPct: 0, results: [], pitches: {} }; }
+function blankStats() { return { played: 0, W: 0, D: 0, L: 0, g: 0, a: 0, bn: 0, sv: 0, y: 0, r: 0, motm: 0, cs: 0, refd: 0, rating: 0, avgR: 0, ratings: [], winPct: 0, results: [], pitches: {} }; }
 function computeStats() {
   const st = {};
   S.players.forEach(p => { st[p.id] = blankStats(); });
@@ -319,12 +362,16 @@ function computeStats() {
       s.g += +e.g || 0; s.a += +e.a || 0; s.bn += +e.bn || 0; s.sv += +e.sv || 0; s.y += +e.y || 0; s.r += +e.r || 0;
       if (opp === 0) s.cs++;
       if (m.motm === pid) s.motm++;
+      s.ratings.push(matchRating(e, my, opp, m.motm === pid, playerById(pid)?.pos1 === 'GK'));
       if (m.pitchId) s.pitches[m.pitchId] = (s.pitches[m.pitchId] || 0) + 1;
     }
     if (m.ref?.type === 'player' && st[m.ref.id]) st[m.ref.id].refd++;
   }
   for (const s of Object.values(st)) {
-    s.pts = s.W * 3 + s.D;
+    const sum = s.ratings.reduce((a, b) => a + b, 0);
+    s.avgR = s.played ? r1(sum / s.played) : 0;
+    s.rating = s.played ? r1((sum + RATING.base * RATING.prior) / (s.played + RATING.prior)) : 0;
+    s.lastR = s.ratings.slice(-5).reverse(); // newest first
     s.winPct = s.played ? Math.round((s.W / s.played) * 100) : 0;
     s.form = s.results.slice(-5).reverse(); // newest first
     s.gpm = s.played ? (s.g / s.played) : 0;
@@ -428,28 +475,28 @@ function render() {
 
 // Tie-break: when two players are equal on the compared stat, the captain goes first.
 const capFirst = (x, y) => (y.p.cap ? 1 : 0) - (x.p.cap ? 1 : 0);
-const SORTS = [['pts', 'النقاط'], ['g', 'الأهداف'], ['a', 'الأسيست'], ['bn', 'البونص'], ['sv', 'الإنقاذات'], ['winPct', 'نسبة الفوز'], ['motm', 'رجل الماتش']];
+const SORTS = [['rating', 'الريت'], ['g', 'الأهداف'], ['a', 'الأسيست'], ['bn', 'البونص'], ['sv', 'الإنقاذات'], ['winPct', 'نسبة الفوز'], ['motm', 'رجل الماتش']];
 const views = {
   standings() {
     const rows = S.players.map(p => ({ p, s: statsOf(p.id) })).filter(x => x.s.played > 0);
     if (!rows.length) return empty('🏆', 'لسه مفيش ماتشات متسجلة… أول ماتش هيحرّك الجدول');
     const leader = (key, label, icon) => {
-      const best = [...rows].sort((x, y) => y.s[key] - x.s[key] || capFirst(x, y) || y.s.pts - x.s.pts)[0];
+      const best = [...rows].sort((x, y) => y.s[key] - x.s[key] || capFirst(x, y) || y.s.rating - x.s.rating)[0];
       const ok = best && best.s[key] > 0;
       return `<div class="card leader" ${ok ? `data-player="${esc(best.p.id)}"` : ''}><div class="ic">${icon}</div><div class="lbl">${label}</div>
         <div class="val">${ok ? best.s[key] : '—'}</div><div class="nm">${ok ? esc(best.p.name) : 'لسه'}</div></div>`;
     };
     const k = S.sort;
-    rows.sort((x, y) => y.s[k] - x.s[k] || capFirst(x, y) || y.s.pts - x.s.pts || y.s.g - x.s.g || x.p.name.localeCompare(y.p.name, 'ar'));
+    rows.sort((x, y) => y.s[k] - x.s[k] || capFirst(x, y) || y.s.rating - x.s.rating || y.s.g - x.s.g || x.p.name.localeCompare(y.p.name, 'ar'));
     const th = (key, label) => `<th class="${k === key ? 'sorted' : ''}">${label}</th>`;
     return `<div class="leaders" style="margin-top:16px">
         ${leader('g', 'الهدّاف', '⚽')}${leader('a', 'ملك الأسيست', '🎯')}${leader('bn', 'ملك البونص', '💎')}${leader('sv', 'ملك الإنقاذات', '🧤')}${leader('motm', 'أكتر رجل ماتش', '⭐')}${leader('cs', 'أنضف شباك', '🧱')}</div>
-      <div class="bar"><h2>جدول الترتيب</h2><div class="chips">${SORTS.map(([s, l]) => `<button class="chip ${k === s ? 'on' : ''}" data-sort="${s}">${l}</button>`).join('')}</div></div>
+      <div class="bar"><h2>جدول الترتيب <button class="btn small ghost" data-act="rating-info">ℹ️ إزاي الريت بيتحسب؟</button></h2><div class="chips">${SORTS.map(([s, l]) => `<button class="chip ${k === s ? 'on' : ''}" data-sort="${s}">${l}</button>`).join('')}</div></div>
       <div class="card tbl-wrap"><table class="tbl"><thead><tr>
-        <th>#</th><th class="pl">اللاعب</th><th>لعب</th><th>ف</th><th>ت</th><th>خ</th>${th('pts', 'نقاط')}${th('winPct', 'فوز %')}${th('g', 'أهداف')}${th('a', 'أسيست')}${th('bn', 'بونص')}${th('sv', 'إنقاذات')}${th('motm', 'رجل الماتش')}<th>شباك نظيفة</th>
+        <th>#</th><th class="pl">اللاعب</th>${th('rating', 'الريت')}<th>لعب</th><th>ف</th><th>ت</th><th>خ</th>${th('winPct', 'فوز %')}${th('g', 'أهداف')}${th('a', 'أسيست')}${th('bn', 'بونص')}${th('sv', 'إنقاذات')}${th('motm', 'رجل الماتش')}<th>شباك نظيفة</th>
       </tr></thead><tbody>
-      ${rows.map(({ p, s }, i) => `<tr data-player="${esc(p.id)}"><td class="rank">${i + 1}</td><td class="pl"><b>${esc(p.name)}</b>${badges(p)}</td>
-        <td>${s.played}</td><td>${s.W}</td><td>${s.D}</td><td>${s.L}</td><td class="num">${s.pts}</td><td>${s.winPct}%</td>
+      ${rows.map(({ p, s }, i) => `<tr data-player="${esc(p.id)}"><td class="rank">${i + 1}</td><td class="pl"><b>${esc(p.name)}</b>${badges(p)}</td><td>${rtChip(s.rating)}</td>
+        <td>${s.played}</td><td>${s.W}</td><td>${s.D}</td><td>${s.L}</td><td>${s.winPct}%</td>
         <td class="num">${s.g}</td><td>${s.a}</td><td>${s.bn}</td><td>${s.sv}</td><td>${s.motm}</td><td>${s.cs}</td></tr>`).join('')}
       </tbody></table></div>`;
   },
@@ -490,7 +537,7 @@ function playerCard(p) {
     <div class="nm">${esc(p.name)}${badges(p)}</div>
     ${p.nick ? `<div class="nick">"${esc(p.nick)}"</div>` : ''}
     <div class="meta">${[age != null ? age + ' سنة' : '', posText(p)].filter(Boolean).map(esc).join(' · ')}</div>
-    <div class="statline">ماتشات <b>${s.played}</b> · أهداف <b>${s.g}</b> · أسيست <b>${s.a}</b></div>
+    <div class="statline">${s.played ? rtChip(s.rating) + ' · ' : ''}ماتشات <b>${s.played}</b> · أهداف <b>${s.g}</b> · أسيست <b>${s.a}</b></div>
     ${formChips(s.form)}
   </div>`;
 }
@@ -524,7 +571,7 @@ function showMatch(id, keepScroll) {
       if (+e.r) ev.push(`<span>🟥 ${+e.r}</span>`);
       if (m.motm === pid) ev.push('<span class="motm-b">⭐ رجل الماتش</span>');
       const p = playerById(pid);
-      return `<div class="lp"><span class="nm">${pName(pid)}${p ? badges(p) : ''}</span><span class="ev">${ev.join('')}</span></div>`;
+      return `<div class="lp"><span class="nm">${rtChip(ratingOf(m, pid))} ${pName(pid)}${p ? badges(p) : ''}</span><span class="ev">${ev.join('')}</span></div>`;
     }).join('');
   };
   const body = `<div class="det-board">
@@ -544,7 +591,7 @@ function showPlayer(id, keepScroll) {
   const s = statsOf(id), age = ageOf(p.birthDate);
   const tiles = [
     ['ماتشات', s.played], ['فوز', s.W], ['تعادل', s.D], ['خسارة', s.L], ['نسبة الفوز', s.winPct + '%'], ['أهداف', s.g], ['أسيست', s.a], ['بونص', s.bn], ['إنقاذات', s.sv],
-    ['أهداف/ماتش', s.gpm.toFixed(2)], ['G+A', s.g + s.a], ['رجل الماتش', s.motm], ['شباك نظيفة', s.cs], ['كروت صفرا', s.y], ['كروت حمرا', s.r], ['ماتشات حكّمها', s.refd], ['النقاط', s.pts],
+    ['أهداف/ماتش', s.gpm.toFixed(2)], ['G+A', s.g + s.a], ['رجل الماتش', s.motm], ['شباك نظيفة', s.cs], ['كروت صفرا', s.y], ['كروت حمرا', s.r], ['ماتشات حكّمها', s.refd], ['متوسط الماتشات', s.played ? s.avgR.toFixed(1) : '—'],
   ];
   const fav = s.favPitch ? pitchById(s.favPitch.id) : null;
   const info = [
@@ -561,9 +608,10 @@ function showPlayer(id, keepScroll) {
       <h2>${esc(p.name)}${badges(p)}</h2>
       <div class="pinfo">${info}</div>
     </div>
+    <div class="rtbanner">${rtChip(s.played ? s.rating : null, true)}<div><b>الريت</b><span class="meta">${s.played ? `من ${s.played} ماتش · <button class="linkbtn" data-act="rating-info">إزاي بيتحسب؟</button>` : 'لسه ملعبش'}</span></div></div>
     <div class="stiles" style="margin-top:14px">${tiles.map(([l, v]) => `<div class="stile"><b>${esc(v)}</b><span>${l}</span></div>`).join('')}</div>
     <div class="sec"><h4>الملعب المفضّل</h4><div>${fav ? `🏟️ ${esc(fav.name)} <span class="meta">(${s.favPitch.n} ماتش)</span>` : (s.favPitch ? 'ملعب محذوف' : '<span class="meta">لسه</span>')}</div></div>
-    <div class="sec"><h4>آخر ٥ ماتشات</h4>${formChips(s.form)}</div>`;
+    <div class="sec"><h4>آخر ٥ ماتشات</h4>${formChips(s.form)}${s.lastR.length ? `<div class="form" style="margin-top:6px">${s.lastR.map(v => rtChip(v)).join('')}</div>` : ''}</div>`;
   const foot = isAdmin() ? `<button class="btn gold" data-edit-player="${esc(p.id)}">تعديل</button><button class="btn danger" data-del-player="${esc(p.id)}">مسح اللاعب</button>` : '';
   const ov = openModal('بروفايل اللاعب', body, foot, { kind: 'player', id });
   if (prevScroll) ov.scrollTop = prevScroll;
@@ -847,6 +895,7 @@ document.addEventListener('click', e => {
   if (act === 'new-pitch') return pitchForm();
   if (act === 'signout') return store.signOut();
   if (act === 'members') return showMembers();
+  if (act === 'rating-info') return showRatingInfo();
   if (act === 'install') return installApp();
   if (act === 'demo-role') return store.setRole(isAdmin() ? 'viewer' : 'admin');
   let el;
