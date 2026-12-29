@@ -311,6 +311,7 @@ const RATING = {
   gdStep: 0.1, gdCap: 0.5,           // + / − per goal of difference, capped
   goal: 0.6, assist: 0.45, bonus: 0.35, save: 0.2,
   penGoal: 0.45, penSave: 0.6,       // penalty scored (counts as a goal too) / penalty saved
+  penMiss: -0.4,                     // penalty missed or saved by the keeper
   csGK: 1.0, cs: 0.4,                // clean sheet: goalkeeper / everyone else
   motm: 0.5, yellow: -0.3, red: -1.0,
   min: 1, max: 10,
@@ -322,7 +323,7 @@ function matchRating(e, my, opp, isMotm, isGK) {
   let r = R.base + (my > opp ? R.win : my < opp ? R.loss : R.draw);
   r += Math.max(-R.gdCap, Math.min(R.gdCap, (my - opp) * R.gdStep));
   r += (+e.g || 0) * R.goal + (+e.a || 0) * R.assist + (+e.bn || 0) * R.bonus + (+e.sv || 0) * R.save;
-  r += (+e.pg || 0) * R.penGoal + (+e.pv || 0) * R.penSave;
+  r += (+e.pg || 0) * R.penGoal + (+e.pv || 0) * R.penSave + (+e.pm || 0) * R.penMiss;
   if (opp === 0) r += isGK ? R.csGK : R.cs;
   if (isMotm) r += R.motm;
   r += (+e.y || 0) * R.yellow + (+e.r || 0) * R.red;
@@ -341,7 +342,7 @@ function showRatingInfo() {
     <table class="tbl rtinfo"><tbody>
       ${row('فوز', R.win)}${row('تعادل', R.draw)}${row('خسارة', R.loss)}
       <tr><td>فرق الأجوان (لكل جون، لحد ±${R.gdCap})</td><td class="num" dir="ltr">±${R.gdStep}</td></tr>
-      ${row('جون', R.goal)}${row('جون من ضربة جزاء', R.penGoal)}${row('أسيست', R.assist)}${row('بونص', R.bonus)}${row('إنقاذ', R.save)}${row('صد ضربة جزاء', R.penSave)}
+      ${row('جون', R.goal)}${row('جون من ضربة جزاء', R.penGoal)}${row('ضربة جزاء ضايعة', R.penMiss)}${row('أسيست', R.assist)}${row('بونص', R.bonus)}${row('إنقاذ', R.save)}${row('صد ضربة جزاء', R.penSave)}
       ${row('شباك نظيفة — حارس', R.csGK)}${row('شباك نظيفة — باقي الفريق', R.cs)}
       ${row('رجل الماتش', R.motm)}${row('كارت أصفر', R.yellow)}${row('كارت أحمر', R.red)}
     </tbody></table>
@@ -350,7 +351,7 @@ function showRatingInfo() {
 
 // ===================== Stats (all derived from matches) =====================
 const matchesAsc = () => [...S.matches].sort((a, b) => (a.date === b.date ? String(a.createdAt).localeCompare(String(b.createdAt)) : String(a.date).localeCompare(String(b.date))));
-function blankStats() { return { played: 0, W: 0, D: 0, L: 0, g: 0, a: 0, bn: 0, sv: 0, pg: 0, pv: 0, y: 0, r: 0, motm: 0, cs: 0, refd: 0, rating: 0, avgR: 0, ratings: [], winPct: 0, results: [], pitches: {} }; }
+function blankStats() { return { played: 0, W: 0, D: 0, L: 0, g: 0, a: 0, bn: 0, sv: 0, pg: 0, pv: 0, pm: 0, y: 0, r: 0, motm: 0, cs: 0, refd: 0, rating: 0, avgR: 0, ratings: [], winPct: 0, results: [], pitches: {} }; }
 function computeStats() {
   const st = {};
   S.players.forEach(p => { st[p.id] = blankStats(); });
@@ -361,7 +362,7 @@ function computeStats() {
       const my = e.t === 'A' ? sa : sbb, opp = e.t === 'A' ? sbb : sa;
       const res = my > opp ? 'W' : my < opp ? 'L' : 'D';
       s.played++; s[res]++; s.results.push(res);
-      s.g += (+e.g || 0) + (+e.pg || 0); s.pg += +e.pg || 0; s.pv += +e.pv || 0; s.a += +e.a || 0; s.bn += +e.bn || 0; s.sv += +e.sv || 0; s.y += +e.y || 0; s.r += +e.r || 0;
+      s.g += (+e.g || 0) + (+e.pg || 0); s.pg += +e.pg || 0; s.pv += +e.pv || 0; s.pm += +e.pm || 0; s.a += +e.a || 0; s.bn += +e.bn || 0; s.sv += +e.sv || 0; s.y += +e.y || 0; s.r += +e.r || 0;
       if (opp === 0) s.cs++;
       if (m.motm === pid) s.motm++;
       s.ratings.push(matchRating(e, my, opp, m.motm === pid, playerById(pid)?.pos1 === 'GK'));
@@ -495,11 +496,11 @@ const views = {
         ${leader('g', 'الهدّاف', '⚽')}${leader('a', 'ملك الأسيست', '🎯')}${leader('bn', 'ملك البونص', '💎')}${leader('sv', 'ملك الإنقاذات', '🧤')}${leader('motm', 'أكتر رجل ماتش', '⭐')}${leader('cs', 'أنضف شباك', '🧱')}</div>
       <div class="bar"><h2>جدول الترتيب <button class="btn small ghost" data-act="rating-info">ℹ️ إزاي الريت بيتحسب؟</button></h2><div class="chips">${SORTS.map(([s, l]) => `<button class="chip ${k === s ? 'on' : ''}" data-sort="${s}">${l}</button>`).join('')}</div></div>
       <div class="card tbl-wrap"><table class="tbl"><thead><tr>
-        <th>#</th><th class="pl">اللاعب</th>${th('rating', 'الريت')}<th>لعب</th><th>ف</th><th>ت</th><th>خ</th>${th('winPct', 'فوز %')}${th('g', 'أهداف')}${th('a', 'أسيست')}${th('bn', 'بونص')}${th('sv', 'إنقاذات')}<th>جزاء</th><th>صد جزاء</th>${th('motm', 'رجل الماتش')}<th>شباك نظيفة</th>
+        <th>#</th><th class="pl">اللاعب</th>${th('rating', 'الريت')}<th>لعب</th><th>ف</th><th>ت</th><th>خ</th>${th('winPct', 'فوز %')}${th('g', 'أهداف')}${th('a', 'أسيست')}${th('bn', 'بونص')}${th('sv', 'إنقاذات')}<th>جزاء</th><th>جزاء ضايع</th><th>صد جزاء</th>${th('motm', 'رجل الماتش')}<th>شباك نظيفة</th>
       </tr></thead><tbody>
       ${rows.map(({ p, s }, i) => `<tr data-player="${esc(p.id)}"><td class="rank">${i + 1}</td><td class="pl"><b>${esc(p.name)}</b>${badges(p)}</td><td>${rtChip(s.rating)}</td>
         <td>${s.played}</td><td>${s.W}</td><td>${s.D}</td><td>${s.L}</td><td>${s.winPct}%</td>
-        <td class="num">${s.g}</td><td>${s.a}</td><td>${s.bn}</td><td>${s.sv}</td><td>${s.pg}</td><td>${s.pv}</td><td>${s.motm}</td><td>${s.cs}</td></tr>`).join('')}
+        <td class="num">${s.g}</td><td>${s.a}</td><td>${s.bn}</td><td>${s.sv}</td><td>${s.pg}</td><td>${s.pm}</td><td>${s.pv}</td><td>${s.motm}</td><td>${s.cs}</td></tr>`).join('')}
       </tbody></table></div>`;
   },
   matches() {
@@ -567,6 +568,7 @@ function showMatch(id, keepScroll) {
       const ev = [];
       if (+e.g) ev.push(`<span>⚽ ${+e.g}</span>`);
       if (+e.pg) ev.push(`<span title="جون جزاء">⚽ج ${+e.pg}</span>`);
+      if (+e.pm) ev.push(`<span title="جزاء ضايع">❌ج ${+e.pm}</span>`);
       if (+e.pv) ev.push(`<span title="صد جزاء">🧤ج ${+e.pv}</span>`);
       if (+e.a) ev.push(`<span>🎯 ${+e.a}</span>`);
       if (+e.bn) ev.push(`<span>💎 ${+e.bn}</span>`);
@@ -594,7 +596,7 @@ function showPlayer(id, keepScroll) {
   const prevScroll = keepScroll ? $('#ov')?.scrollTop : 0;
   const s = statsOf(id), age = ageOf(p.birthDate);
   const tiles = [
-    ['ماتشات', s.played], ['فوز', s.W], ['تعادل', s.D], ['خسارة', s.L], ['نسبة الفوز', s.winPct + '%'], ['أهداف', s.g], ['أسيست', s.a], ['بونص', s.bn], ['إنقاذات', s.sv], ['أجوان جزاء', s.pg], ['صد جزاء', s.pv],
+    ['ماتشات', s.played], ['فوز', s.W], ['تعادل', s.D], ['خسارة', s.L], ['نسبة الفوز', s.winPct + '%'], ['أهداف', s.g], ['أسيست', s.a], ['بونص', s.bn], ['إنقاذات', s.sv], ['أجوان جزاء', s.pg], ['جزاء ضايع', s.pm], ['صد جزاء', s.pv],
     ['أهداف/ماتش', s.gpm.toFixed(2)], ['G+A', s.g + s.a], ['رجل الماتش', s.motm], ['شباك نظيفة', s.cs], ['كروت صفرا', s.y], ['كروت حمرا', s.r], ['ماتشات حكّمها', s.refd], ['متوسط الماتشات', s.played ? s.avgR.toFixed(1) : '—'],
   ];
   const fav = s.favPitch ? pitchById(s.favPitch.id) : null;
@@ -830,7 +832,7 @@ function matchForm(id) {
   };
   ['#mf-sa', '#mf-sb'].forEach(s => { $(s).oninput = () => { scoreTouched = true; autoScore(); }; });
 
-  const statFields = [['g', 'أهداف'], ['pg', 'جون جزاء'], ['a', 'أسيست'], ['bn', 'بونص'], ['sv', 'إنقاذات'], ['pv', 'صد جزاء'], ['y', 'صفرا'], ['r', 'حمرا']];
+  const statFields = [['g', 'أهداف'], ['pg', 'جون جزاء'], ['pm', 'جزاء ضايع'], ['a', 'أسيست'], ['bn', 'بونص'], ['sv', 'إنقاذات'], ['pv', 'صد جزاء'], ['y', 'صفرا'], ['r', 'حمرا']];
   const drawLu = () => {
     const box = $('#mf-lu'); if (!box) return;
     box.innerHTML = footballers().map(p => {
@@ -838,7 +840,7 @@ function matchForm(id) {
       return `<div class="lu-row ${t ? 't' + t : ''}" data-pid="${esc(p.id)}">
         <div class="lu-head"><span class="nm">${esc(p.name)}${p.nick ? ` <span class="meta">"${esc(p.nick)}"</span>` : ''}</span>
           <span class="seg"><button type="button" data-t="" class="${!t ? 'on' : ''}">—</button><button type="button" data-t="A" class="${t === 'A' ? 'on' : ''}">١</button><button type="button" data-t="B" class="${t === 'B' ? 'on b' : ''}">٢</button></span></div>
-        ${t ? `<div class="lu-stats">${statFields.map(([k, l]) => `<label>${l}<input type="number" min="0" max="${k === 'r' ? 1 : k === 'y' ? 2 : (k === 'pg' || k === 'pv') ? 20 : 50}" inputmode="numeric" data-k="${k}" value="${+e[k] || 0}"></label>`).join('')}
+        ${t ? `<div class="lu-stats">${statFields.map(([k, l]) => `<label>${l}<input type="number" min="0" max="${k === 'r' ? 1 : k === 'y' ? 2 : (k === 'pg' || k === 'pv' || k === 'pm') ? 20 : 50}" inputmode="numeric" data-k="${k}" value="${+e[k] || 0}"></label>`).join('')}
           <label class="motm">⭐ رجل الماتش<input type="radio" name="mf-motm" value="${esc(p.id)}" ${motm === p.id ? 'checked' : ''}></label></div>` : ''}
       </div>`;
     }).join('');
@@ -849,13 +851,13 @@ function matchForm(id) {
     luBox.addEventListener('click', e => {
       const b = e.target.closest('[data-t]'); if (!b) return;
       const pid = b.closest('[data-pid]').dataset.pid, t = b.dataset.t;
-      if (!t) { delete lu[pid]; if (motm === pid) motm = ''; } else lu[pid] = { g: 0, pg: 0, a: 0, bn: 0, sv: 0, pv: 0, y: 0, r: 0, ...(lu[pid] || {}), t };
+      if (!t) { delete lu[pid]; if (motm === pid) motm = ''; } else lu[pid] = { g: 0, pg: 0, pm: 0, a: 0, bn: 0, sv: 0, pv: 0, y: 0, r: 0, ...(lu[pid] || {}), t };
       drawLu(); autoScore();
     });
     luBox.addEventListener('input', e => {
       const inp = e.target; const pid = inp.closest('[data-pid]')?.dataset.pid; if (!pid || !lu[pid]) return;
       if (inp.type === 'radio') { motm = inp.value; return; }
-      const k = inp.dataset.k; lu[pid][k] = clampInt(inp.value, 0, k === 'r' ? 1 : k === 'y' ? 2 : (k === 'pg' || k === 'pv') ? 20 : 50);
+      const k = inp.dataset.k; lu[pid][k] = clampInt(inp.value, 0, k === 'r' ? 1 : k === 'y' ? 2 : (k === 'pg' || k === 'pv' || k === 'pm') ? 20 : 50);
       if (k === 'g' || k === 'pg') autoScore();
     });
     luBox.addEventListener('change', e => { if (e.target.type === 'radio') motm = e.target.value; });
@@ -871,7 +873,7 @@ function matchForm(id) {
     if (refObj.type === 'player' && lu[refObj.id]) return toast('الحكم مينفعش يبقى لاعب في نفس الماتش', 'err');
     const lineup = { ...orphans };
     for (const [pid, e] of Object.entries(lu)) {
-      lineup[pid] = { t: e.t === 'B' ? 'B' : 'A', g: clampInt(e.g, 0, 50), a: clampInt(e.a, 0, 50), bn: clampInt(e.bn, 0, 50), sv: clampInt(e.sv, 0, 50), pg: clampInt(e.pg, 0, 20), pv: clampInt(e.pv, 0, 20), y: clampInt(e.y, 0, 2), r: clampInt(e.r, 0, 1) };
+      lineup[pid] = { t: e.t === 'B' ? 'B' : 'A', g: clampInt(e.g, 0, 50), a: clampInt(e.a, 0, 50), bn: clampInt(e.bn, 0, 50), sv: clampInt(e.sv, 0, 50), pg: clampInt(e.pg, 0, 20), pv: clampInt(e.pv, 0, 20), pm: clampInt(e.pm, 0, 20), y: clampInt(e.y, 0, 2), r: clampInt(e.r, 0, 1) };
     }
     const pitchId = $('#mf-pitch').value;
     const row = {
