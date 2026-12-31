@@ -232,6 +232,8 @@ function makeSupaStore(sb, role, email) {
         const res = await Promise.all(tables.map(x => sb.from(x).select('*')));
         res.forEach(chk);
         const data = Object.fromEntries(tables.map((t, i) => [t, res[i].data]));
+        const ex = await sb.from('player_extras').select('*'); // optional table (added by update SQL)
+        data.player_extras = ex.error ? [] : ex.data;
         if (role === 'admin') {
           const [m, r] = await Promise.all([sb.from('members').select('*'), sb.from('join_requests').select('*')]);
           data.members = m.error ? [] : m.data; data.join_requests = r.error ? [] : r.data;
@@ -248,7 +250,7 @@ function makeSupaStore(sb, role, email) {
     async remove(table, id) { if (role !== 'admin') throw { code: '42501' }; chk(await sb.from(table).delete().eq('id', id)); },
     onChange(cb) {
       const ch = sb.channel('matchat-live');
-      ['players', 'pitches', 'matches', 'domino_players', 'domino_games', 'domino_sessions', ...(role === 'admin' ? ['members', 'join_requests'] : [])].forEach(t => ch.on('postgres_changes', { event: '*', schema: 'public', table: t }, cb));
+      ['players', 'pitches', 'matches', 'player_extras', 'domino_players', 'domino_games', 'domino_sessions', ...(role === 'admin' ? ['members', 'join_requests'] : [])].forEach(t => ch.on('postgres_changes', { event: '*', schema: 'public', table: t }, cb));
       ch.subscribe();
     },
     async signOut() { await sb.auth.signOut(); location.reload(); },
@@ -268,7 +270,7 @@ let store = null;
 const S = {
   players: [], pitches: [], matches: [], tab: 'standings', sort: 'rating', stats: {},
   section: 'football', dplayers: [], dgames: [], dsessions: [], dtab: 'standings', dsort: 'W', psort: 'games', h2h: ['', ''],
-  members: [], requests: [],
+  members: [], requests: [], extras: [], mr: {},
 };
 try { if (localStorage.getItem('matchat-section') === 'domino') S.section = 'domino'; } catch { }
 const isAdmin = () => store?.role === 'admin';
@@ -286,6 +288,7 @@ async function reload() {
     S.dplayers = (d.domino_players || []).map(normDPlayer).sort((a, b) => a.name.localeCompare(b.name, 'ar'));
     S.dgames = (d.domino_games || []).filter(g => Array.isArray(g.pairA) && Array.isArray(g.pairB));
     S.dsessions = d.domino_sessions || [];
+    S.extras = (d.player_extras || []).filter(x => x && x.playerId);
     const before = S.requests.length, first = !S._loaded;
     S.members = (d.members || []).slice().sort((a, b) => (a.role === b.role ? a.email.localeCompare(b.email) : a.role === 'admin' ? -1 : 1));
     S.requests = (d.join_requests || []).slice().sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
@@ -305,86 +308,180 @@ const scheduleReload = () => { clearTimeout(reloadTimer); reloadTimer = setTimeo
 
 // ===================== Player rating (0–10, like football apps) =====================
 // Every player starts a match at 6.0, then gains or loses points for what happened in it.
+// Result-related points are scaled by the share of the match the player was on the pitch.
 const RATING = {
   base: 6.0,
   win: 1.0, draw: 0.3, loss: -0.5,   // match result
   gdStep: 0.1, gdCap: 0.5,           // + / − per goal of difference, capped
-  goal: 0.6, assist: 0.45, bonus: 0.35, save: 0.2,
+  goal: 0.6, assist: 0.45, bonus: 0.35, save: 0.2, interception: 0.15,
   penGoal: 0.45, penSave: 0.6,       // penalty scored (counts as a goal too) / penalty saved
   penMiss: -0.4,                     // penalty missed or saved by the keeper
   csGK: 1.0, cs: 0.4,                // clean sheet: goalkeeper / everyone else
   motm: 0.5, yellow: -0.3, red: -1.0,
   min: 1, max: 10,
-  prior: 2,                          // overall rating = average, pulled toward 6.0 as if 2 extra matches at 6.0
+  prior: 1,                          // overall rating is pulled toward 6.0 as if 1 extra full match at 6.0
 };
+// The 8 performance dimensions. "stat" ones are computed from real numbers; all can also get an
+// admin estimate (players.skills). Estimates and real numbers are kept apart and blended 50/50.
+const DIMS = [
+  ['drib', 'المهارات والمراوغة', '🪄'],
+  ['work', 'الحركة والمجهود البدني', '🏃'],
+  ['play', 'صناعة اللعب والرؤية والتمرير', '🧠'],
+  ['finish', 'الفاعلية الهجومية', '⚽'],
+  ['waste', 'إهدار الفرص (أعلى = بيضيّع أقل)', '🎯'],
+  ['gk', 'التصديات وحماية المرمى', '🧤'],
+  ['def', 'الاعتراضات والتمركز الدفاعي', '🛡️'],
+  ['impact', 'التأثير العام في الماتش', '⭐'],
+];
+const DIM_KEYS = DIMS.map(d => d[0]);
 const r1 = x => Math.round(x * 10) / 10;
-function matchRating(e, my, opp, isMotm, isGK) {
+const clamp10 = x => Math.max(RATING.min, Math.min(RATING.max, x));
+const COUNT_KEYS = ['g', 'a', 'bn', 'sv', 'ic', 'pg', 'pv', 'pm', 'y', 'r'];
+
+// Minutes: a match may have a duration; each lineup entry may have its own minutes (subs).
+const matchDur = m => (+m?.duration > 0 ? +m.duration : null);
+const entryMin = (m, e) => (e && e.min != null && e.min !== '' ? +e.min : matchDur(m));
+const entryShare = (m, e) => { const d = matchDur(m), mn = entryMin(m, e); return d && mn != null ? Math.max(0, Math.min(1, mn / d)) : 1; };
+
+function matchRating(e, my, opp, isMotm, isGK, share = 1) {
   const R = RATING;
-  let r = R.base + (my > opp ? R.win : my < opp ? R.loss : R.draw);
-  r += Math.max(-R.gdCap, Math.min(R.gdCap, (my - opp) * R.gdStep));
-  r += (+e.g || 0) * R.goal + (+e.a || 0) * R.assist + (+e.bn || 0) * R.bonus + (+e.sv || 0) * R.save;
+  let res = (my > opp ? R.win : my < opp ? R.loss : R.draw) + Math.max(-R.gdCap, Math.min(R.gdCap, (my - opp) * R.gdStep));
+  if (opp === 0) res += isGK ? R.csGK : R.cs;
+  let r = R.base + res * share;
+  r += (+e.g || 0) * R.goal + (+e.a || 0) * R.assist + (+e.bn || 0) * R.bonus + (+e.sv || 0) * R.save + (+e.ic || 0) * R.interception;
   r += (+e.pg || 0) * R.penGoal + (+e.pv || 0) * R.penSave + (+e.pm || 0) * R.penMiss;
-  if (opp === 0) r += isGK ? R.csGK : R.cs;
   if (isMotm) r += R.motm;
   r += (+e.y || 0) * R.yellow + (+e.r || 0) * R.red;
-  return r1(Math.max(R.min, Math.min(R.max, r)));
+  return r1(clamp10(r));
+}
+// Aggregate stats (player_extras) cover several matches without a per-match split. For the
+// per-match rating only, they are spread over those matches by minutes played; totals stay exact.
+function extrasShare(pid, m) {
+  const out = {};
+  for (const x of S.extras) {
+    if (x.playerId !== pid || !Array.isArray(x.matchIds) || !x.matchIds.includes(m.id)) continue;
+    const linked = x.matchIds.map(id => S.matches.find(mm => mm.id === id)).filter(mm => mm?.lineup?.[pid]);
+    const tot = linked.reduce((n, mm) => n + (entryMin(mm, mm.lineup[pid]) ?? 1), 0);
+    const w = tot ? (entryMin(m, m.lineup[pid]) ?? 1) / tot : 0;
+    COUNT_KEYS.forEach(k => { if (+x[k]) out[k] = (out[k] || 0) + (+x[k]) * w; });
+  }
+  return out;
 }
 function ratingOf(m, pid) {
   const e = m.lineup?.[pid]; if (!e || (e.t !== 'A' && e.t !== 'B')) return null;
-  const sa = +m.scoreA || 0, sbb = +m.scoreB || 0;
-  return matchRating(e, e.t === 'A' ? sa : sbb, e.t === 'A' ? sbb : sa, m.motm === pid, playerById(pid)?.pos1 === 'GK');
+  if (S.mr?.[m.id]?.[pid] != null) return S.mr[m.id][pid];
+  const sa = +m.scoreA || 0, sbb = +m.scoreB || 0, ex = extrasShare(pid, m);
+  const merged = { ...e }; COUNT_KEYS.forEach(k => { merged[k] = (+e[k] || 0) + (ex[k] || 0); });
+  return matchRating(merged, e.t === 'A' ? sa : sbb, e.t === 'A' ? sbb : sa, m.motm === pid, playerById(pid)?.pos1 === 'GK', entryShare(m, e));
+}
+// MVP of a match: the one the admin picked, otherwise the highest-rated player (captain wins ties).
+function mvpOf(m) {
+  if (m.motm && m.lineup?.[m.motm]) return m.motm;
+  let best = null, bv = -1;
+  for (const pid of Object.keys(m.lineup || {})) {
+    const v = ratingOf(m, pid); if (v == null || !playerById(pid)) continue;
+    if (v > bv || (v === bv && playerById(pid)?.cap)) { best = pid; bv = v; }
+  }
+  return best;
 }
 const rtClass = v => (v >= 8 ? 'r-elite' : v >= 7 ? 'r-good' : v >= 6 ? 'r-ok' : 'r-bad');
 const rtChip = (v, big) => (v == null ? '<span class="rt r-none">—</span>' : `<span class="rt ${rtClass(v)}${big ? ' big' : ''}">${v.toFixed(1)}</span>`);
 function showRatingInfo() {
   const R = RATING, row = (l, v) => `<tr><td>${l}</td><td class="num" dir="ltr">${v > 0 ? '+' : ''}${v}</td></tr>`;
-  openModal('إزاي الريت بيتحسب؟', `<p>كل لاعب بيبدأ الماتش بـ <b>${R.base.toFixed(1)}</b> وبيزيد أو يقل حسب اللي عمله، والريت بيفضل بين ${R.min} و ${R.max}.</p>
+  openModal('إزاي الريت بيتحسب؟', `<h4 class="msec">١) ريت كل ماتش</h4>
+    <p>كل لاعب بيبدأ الماتش بـ <b>${R.base.toFixed(1)}</b> وبيزيد أو يقل حسب اللي عمله، والريت بيفضل بين ${R.min} و ${R.max}. نقط النتيجة والشباك النظيفة بتتحسب على قد الدقايق اللي لعبها (البديل اللي لعب 5 دقايق من 40 بياخد ثُمنها بس).</p>
     <table class="tbl rtinfo"><tbody>
       ${row('فوز', R.win)}${row('تعادل', R.draw)}${row('خسارة', R.loss)}
       <tr><td>فرق الأجوان (لكل جون، لحد ±${R.gdCap})</td><td class="num" dir="ltr">±${R.gdStep}</td></tr>
-      ${row('جون', R.goal)}${row('جون من ضربة جزاء', R.penGoal)}${row('ضربة جزاء ضايعة', R.penMiss)}${row('أسيست', R.assist)}${row('بونص', R.bonus)}${row('إنقاذ', R.save)}${row('صد ضربة جزاء', R.penSave)}
+      ${row('جون', R.goal)}${row('جون من ضربة جزاء', R.penGoal)}${row('ضربة جزاء ضايعة', R.penMiss)}${row('مساهمة', R.assist)}${row('بونص', R.bonus)}${row('تصدّي', R.save)}${row('صد ضربة جزاء', R.penSave)}${row('اعتراض', R.interception)}
       ${row('شباك نظيفة — حارس', R.csGK)}${row('شباك نظيفة — باقي الفريق', R.cs)}
       ${row('رجل الماتش', R.motm)}${row('كارت أصفر', R.yellow)}${row('كارت أحمر', R.red)}
     </tbody></table>
-    <p class="muted" style="font-size:13px">ريت اللاعب العام = متوسط ريتاته في كل الماتشات، بس بيتسحب شوية ناحية ${R.base.toFixed(1)} لحد ما يلعب كام ماتش، عشان محدش يتصدر بماتش واحد حلو. كل ما يلعب أكتر، الريت بيعبّر عن مستواه الحقيقي أكتر.</p>`);
+    <h4 class="msec">٢) تقييم الأداء العام (الريت في جدول الترتيب)</h4>
+    <p>متوسط ٨ مهارات، كل واحدة من 10:</p>
+    <ul class="dimlist">${DIMS.map(([, l, i]) => `<li>${i} ${l}</li>`).join('')}</ul>
+    <p class="muted" style="font-size:13px">الفاعلية الهجومية والمساهمات والتصديات والاعتراضات والجزاء الضايع بتتحسب من الأرقام الفعلية لكل ماتش كامل لعبه اللاعب (يعني على قد دقايقه)، والتأثير العام = متوسط ريت ماتشاته. المهارات والمجهود وأي تقييم تقديري بيحطه الأدمن في بروفايل اللاعب، ولو فيه رقم فعلي وتقدير لنفس المهارة بيتاخد متوسطهم. المهارة اللي مالهاش أي بيانات مش بتدخل في الحساب. وفي الآخر الريت بيتسحب شوية ناحية ${R.base.toFixed(1)} للي لعب دقايق قليلة، عشان محدش يتظلم أو يتصدر بدقايق قليلة.</p>`);
 }
 
-// ===================== Stats (all derived from matches) =====================
+// ===================== Stats (all derived from matches + aggregate extras) =====================
 const matchesAsc = () => [...S.matches].sort((a, b) => (a.date === b.date ? String(a.createdAt).localeCompare(String(b.createdAt)) : String(a.date).localeCompare(String(b.date))));
-function blankStats() { return { played: 0, W: 0, D: 0, L: 0, g: 0, a: 0, bn: 0, sv: 0, pg: 0, pv: 0, pm: 0, y: 0, r: 0, motm: 0, cs: 0, refd: 0, rating: 0, avgR: 0, ratings: [], winPct: 0, results: [], pitches: {} }; }
+function blankStats() {
+  return { played: 0, W: 0, D: 0, L: 0, g: 0, a: 0, bn: 0, sv: 0, ic: 0, pg: 0, pv: 0, pm: 0, y: 0, r: 0, motm: 0, mvp: 0, cs: 0, refd: 0,
+    share: 0, minutes: 0, minutesKnown: false, rating: 0, avgR: 0, ratings: [], dims: {}, winPct: 0, results: [], pitches: {} };
+}
 function computeStats() {
   const st = {};
   S.players.forEach(p => { st[p.id] = blankStats(); });
-  for (const m of matchesAsc()) {
+  S.mr = {};
+  const wsum = {};
+  const ms = matchesAsc();
+  for (const m of ms) {
     const sa = +m.scoreA || 0, sbb = +m.scoreB || 0;
+    S.mr[m.id] = {};
     for (const [pid, e] of Object.entries(m.lineup || {})) {
       const s = st[pid]; if (!s || (e.t !== 'A' && e.t !== 'B')) continue;
       const my = e.t === 'A' ? sa : sbb, opp = e.t === 'A' ? sbb : sa;
-      const res = my > opp ? 'W' : my < opp ? 'L' : 'D';
-      s.played++; s[res]++; s.results.push(res);
-      s.g += (+e.g || 0) + (+e.pg || 0); s.pg += +e.pg || 0; s.pv += +e.pv || 0; s.pm += +e.pm || 0; s.a += +e.a || 0; s.bn += +e.bn || 0; s.sv += +e.sv || 0; s.y += +e.y || 0; s.r += +e.r || 0;
+      const res = my > opp ? 'W' : my < opp ? 'L' : 'D', sh = entryShare(m, e), mn = entryMin(m, e);
+      s.played++; s[res]++; s.results.push(res); s.share += sh;
+      if (mn != null) { s.minutes += mn; s.minutesKnown = true; }
+      s.g += (+e.g || 0) + (+e.pg || 0);
+      ['a', 'bn', 'sv', 'ic', 'pg', 'pv', 'pm', 'y', 'r'].forEach(k => { s[k] += +e[k] || 0; });
       if (opp === 0) s.cs++;
       if (m.motm === pid) s.motm++;
-      s.ratings.push(matchRating(e, my, opp, m.motm === pid, playerById(pid)?.pos1 === 'GK'));
       if (m.pitchId) s.pitches[m.pitchId] = (s.pitches[m.pitchId] || 0) + 1;
     }
     if (m.ref?.type === 'player' && st[m.ref.id]) st[m.ref.id].refd++;
   }
-  for (const s of Object.values(st)) {
-    const sum = s.ratings.reduce((a, b) => a + b, 0);
-    s.avgR = s.played ? r1(sum / s.played) : 0;
-    s.rating = s.played ? r1((sum + RATING.base * RATING.prior) / (s.played + RATING.prior)) : 0;
-    s.lastR = s.ratings.slice(-5).reverse(); // newest first
+  // aggregate stats recorded for several matches at once (exact totals, no per-match split)
+  for (const x of S.extras) {
+    const s = st[x.playerId]; if (!s) continue;
+    s.g += (+x.g || 0) + (+x.pg || 0);
+    ['a', 'bn', 'sv', 'ic', 'pg', 'pv', 'pm', 'y', 'r'].forEach(k => { s[k] += +x[k] || 0; });
+  }
+  // per-match ratings + MVPs (after extras are known)
+  for (const m of ms) {
+    for (const [pid, e] of Object.entries(m.lineup || {})) {
+      const s = st[pid]; if (!s || (e.t !== 'A' && e.t !== 'B')) continue;
+      const v = ratingOf(m, pid); S.mr[m.id][pid] = v;
+      const sh = entryShare(m, e);
+      s.ratings.push(v); wsum[pid] = (wsum[pid] || 0) + v * sh;
+    }
+    const mv = mvpOf(m); if (mv && st[mv]) st[mv].mvp++;
+  }
+  for (const p of S.players) {
+    const s = st[p.id];
     s.winPct = s.played ? Math.round((s.W / s.played) * 100) : 0;
     s.form = s.results.slice(-5).reverse(); // newest first
-    s.gpm = s.played ? (s.g / s.played) : 0;
+    s.gpm = s.share ? (s.g / s.share) : 0;
+    s.avgR = s.share ? r1(wsum[p.id] / s.share) : 0;
+    s.lastR = s.ratings.slice(-5).reverse();
     const fav = Object.entries(s.pitches).sort((a, b) => b[1] - a[1])[0];
     s.favPitch = fav ? { id: fav[0], n: fav[1] } : null;
+    // 8 performance dimensions: real-number part + admin estimate part, kept apart
+    const per = k => (s.share ? s[k] / s.share : 0);
+    const statDim = {
+      finish: s.share ? clamp10(5 + 2.5 * per('g')) : null,
+      play: s.share ? clamp10(5 + 3 * per('a')) : null,
+      gk: s.share && (s.sv + s.pv) ? clamp10(5 + per('sv') + 1.5 * per('pv')) : null,
+      def: s.share && s.ic ? clamp10(5 + 0.8 * per('ic')) : null,
+      waste: s.share && s.pm ? clamp10(7 - 1.5 * per('pm')) : null,
+      impact: s.share ? s.avgR : null,
+    };
+    const sk = p.skills && typeof p.skills === 'object' ? p.skills : {};
+    const vals = [];
+    for (const k of DIM_KEYS) {
+      const a = statDim[k] ?? null, b = Number.isFinite(+sk[k]) && +sk[k] >= 1 ? clamp10(+sk[k]) : null;
+      const v = a != null && b != null ? (a + b) / 2 : (a ?? b);
+      s.dims[k] = { v: v == null ? null : r1(v), stat: a == null ? null : r1(a), est: b };
+      if (v != null && s.played) vals.push(v);
+    }
+    const raw = vals.length ? vals.reduce((x, y) => x + y, 0) / vals.length : 0;
+    s.rating = s.played ? r1((raw * s.share + RATING.base * RATING.prior) / (s.share + RATING.prior)) : 0;
   }
   S.stats = st;
 }
 const statsOf = id => S.stats[id] || blankStats();
-
+const fmtMin = s => (s.minutesKnown ? `${s.minutes} د` : '—');
 // ===================== Visual pieces =====================
 let svgN = 0;
 function shirtSVG(c1, c2, pt, num, size = 48) {
@@ -478,7 +575,7 @@ function render() {
 
 // Tie-break: when two players are equal on the compared stat, the captain goes first.
 const capFirst = (x, y) => (y.p.cap ? 1 : 0) - (x.p.cap ? 1 : 0);
-const SORTS = [['rating', 'الريت'], ['g', 'الأهداف'], ['a', 'الأسيست'], ['bn', 'البونص'], ['sv', 'الإنقاذات'], ['winPct', 'نسبة الفوز'], ['motm', 'رجل الماتش']];
+const SORTS = [['rating', 'الريت'], ['g', 'الأهداف'], ['a', 'المساهمات'], ['sv', 'التصديات'], ['ic', 'الاعتراضات'], ['minutes', 'الدقايق'], ['mvp', 'MVP'], ['winPct', 'نسبة الفوز'], ['bn', 'البونص']];
 const views = {
   standings() {
     const rows = S.players.map(p => ({ p, s: statsOf(p.id) })).filter(x => x.s.played > 0);
@@ -486,26 +583,27 @@ const views = {
     const leader = (key, label, icon) => {
       const best = [...rows].sort((x, y) => y.s[key] - x.s[key] || capFirst(x, y) || y.s.rating - x.s.rating)[0];
       const ok = best && best.s[key] > 0;
+      const val = ok ? (key === 'rating' ? best.s.rating.toFixed(1) : best.s[key]) : '—';
       return `<div class="card leader" ${ok ? `data-player="${esc(best.p.id)}"` : ''}><div class="ic">${icon}</div><div class="lbl">${label}</div>
-        <div class="val">${ok ? best.s[key] : '—'}</div><div class="nm">${ok ? esc(best.p.name) : 'لسه'}</div></div>`;
+        <div class="val">${val}</div><div class="nm">${ok ? esc(best.p.name) : 'لسه'}</div></div>`;
     };
     const k = S.sort;
     rows.sort((x, y) => y.s[k] - x.s[k] || capFirst(x, y) || y.s.rating - x.s.rating || y.s.g - x.s.g || x.p.name.localeCompare(y.p.name, 'ar'));
     const th = (key, label) => `<th class="${k === key ? 'sorted' : ''}">${label}</th>`;
     return `<div class="leaders" style="margin-top:16px">
-        ${leader('g', 'الهدّاف', '⚽')}${leader('a', 'ملك الأسيست', '🎯')}${leader('bn', 'ملك البونص', '💎')}${leader('sv', 'ملك الإنقاذات', '🧤')}${leader('motm', 'أكتر رجل ماتش', '⭐')}${leader('cs', 'أنضف شباك', '🧱')}</div>
+        ${leader('rating', 'أفضل لاعب', '👑')}${leader('g', 'الهدّاف', '⚽')}${leader('a', 'ملك المساهمات', '🎯')}${leader('sv', 'ملك التصديات', '🧤')}${leader('ic', 'ملك الاعتراضات', '🛡️')}${leader('mvp', 'أكتر MVP', '⭐')}${leader('bn', 'ملك البونص', '💎')}${leader('cs', 'أنضف شباك', '🧱')}</div>
       <div class="bar"><h2>جدول الترتيب <button class="btn small ghost" data-act="rating-info">ℹ️ إزاي الريت بيتحسب؟</button></h2><div class="chips">${SORTS.map(([s, l]) => `<button class="chip ${k === s ? 'on' : ''}" data-sort="${s}">${l}</button>`).join('')}</div></div>
       <div class="card tbl-wrap"><table class="tbl"><thead><tr>
-        <th>#</th><th class="pl">اللاعب</th>${th('rating', 'الريت')}<th>لعب</th><th>ف</th><th>ت</th><th>خ</th>${th('winPct', 'فوز %')}${th('g', 'أهداف')}${th('a', 'أسيست')}${th('bn', 'بونص')}${th('sv', 'إنقاذات')}<th>جزاء</th><th>جزاء ضايع</th><th>صد جزاء</th>${th('motm', 'رجل الماتش')}<th>شباك نظيفة</th>
+        <th>#</th><th class="pl">اللاعب</th>${th('rating', 'الريت')}<th>لعب</th>${th('minutes', 'دقايق')}<th>ف</th><th>ت</th><th>خ</th>${th('winPct', 'فوز %')}${th('g', 'أهداف')}${th('a', 'مساهمات')}${th('sv', 'تصديات')}${th('ic', 'اعتراضات')}${th('bn', 'بونص')}<th>جزاء</th><th>جزاء ضايع</th><th>صد جزاء</th>${th('mvp', 'MVP')}<th>شباك نظيفة</th>
       </tr></thead><tbody>
       ${rows.map(({ p, s }, i) => `<tr data-player="${esc(p.id)}"><td class="rank">${i + 1}</td><td class="pl"><b>${esc(p.name)}</b>${badges(p)}</td><td>${rtChip(s.rating)}</td>
-        <td>${s.played}</td><td>${s.W}</td><td>${s.D}</td><td>${s.L}</td><td>${s.winPct}%</td>
-        <td class="num">${s.g}</td><td>${s.a}</td><td>${s.bn}</td><td>${s.sv}</td><td>${s.pg}</td><td>${s.pm}</td><td>${s.pv}</td><td>${s.motm}</td><td>${s.cs}</td></tr>`).join('')}
+        <td>${s.played}</td><td>${fmtMin(s)}</td><td>${s.W}</td><td>${s.D}</td><td>${s.L}</td><td>${s.winPct}%</td>
+        <td class="num">${s.g}</td><td>${s.a}</td><td>${s.sv}</td><td>${s.ic}</td><td>${s.bn}</td><td>${s.pg}</td><td>${s.pm}</td><td>${s.pv}</td><td>${s.mvp}</td><td>${s.cs}</td></tr>`).join('')}
       </tbody></table></div>`;
   },
   matches() {
     const list = matchesAsc().reverse();
-    const head = `<div class="bar"><h2>الماتشات</h2></div>`;
+    const head = `<div class="bar"><h2>الماتشات</h2>${isAdmin() && !kaminDone() ? '<button class="btn" data-act="kamin-import">📥 ماتشين كامين الصفني</button>' : ''}</div>`;
     if (!list.length) return head + empty('📋', isAdmin() ? 'مفيش ماتشات لسه — دوس "+ ماتش جديد" وسجّل أول ماتش' : 'مفيش ماتشات لسه — استنى الكابتن يسجّل');
     return head + `<div class="grid">${list.map(matchCard).join('')}</div>`;
   },
@@ -530,6 +628,7 @@ function matchCard(m) {
   return `<div class="card mcard" data-match="${esc(m.id)}" role="button" tabindex="0">
     <div class="top"><span>📅 ${fmtDate(m.date)}</span><span>${pt ? '🏟️ ' + esc(pt.name) : (m.pitchId ? '🏟️ ملعب محذوف' : '')}</span></div>
     <div class="board"><div class="team">${esc(m.teamA || 'فريق أ')}</div><div class="score">${+m.scoreB || 0} - ${+m.scoreA || 0}</div><div class="team">${esc(m.teamB || 'فريق ب')}</div></div>
+    ${(() => { const mv = mvpOf(m), d = matchDur(m); return mv || d ? `<div class="top" style="margin-top:8px">${mv ? `<span>⭐ ${pName(mv)}</span>` : '<span></span>'}${d ? `<span>⏱️ ${d}د</span>` : ''}</div>` : ''; })()}
   </div>`;
 }
 function playerCard(p) {
@@ -540,7 +639,7 @@ function playerCard(p) {
     <div class="nm">${esc(p.name)}${badges(p)}</div>
     ${p.nick ? `<div class="nick">"${esc(p.nick)}"</div>` : ''}
     <div class="meta">${[age != null ? age + ' سنة' : '', posText(p)].filter(Boolean).map(esc).join(' · ')}</div>
-    <div class="statline">${s.played ? rtChip(s.rating) + ' · ' : ''}ماتشات <b>${s.played}</b> · أهداف <b>${s.g}</b> · أسيست <b>${s.a}</b></div>
+    <div class="statline">${s.played ? rtChip(s.rating) + ' · ' : ''}ماتشات <b>${s.played}</b> · أهداف <b>${s.g}</b> · مساهمات <b>${s.a}</b></div>
     ${formChips(s.form)}
   </div>`;
 }
@@ -570,34 +669,56 @@ function showMatch(id, keepScroll) {
       if (+e.pg) ev.push(`<span title="جون جزاء">⚽ج ${+e.pg}</span>`);
       if (+e.pm) ev.push(`<span title="جزاء ضايع">❌ج ${+e.pm}</span>`);
       if (+e.pv) ev.push(`<span title="صد جزاء">🧤ج ${+e.pv}</span>`);
-      if (+e.a) ev.push(`<span>🎯 ${+e.a}</span>`);
+      if (+e.a) ev.push(`<span title="مساهمات">🎯 ${+e.a}</span>`);
       if (+e.bn) ev.push(`<span>💎 ${+e.bn}</span>`);
-      if (+e.sv) ev.push(`<span>🧤 ${+e.sv}</span>`);
+      if (+e.sv) ev.push(`<span title="تصديات">🧤 ${+e.sv}</span>`);
+      if (+e.ic) ev.push(`<span title="اعتراضات">🛡️ ${+e.ic}</span>`);
+      { const d = matchDur(m), mn = entryMin(m, e); if (d && mn != null && mn < d) ev.push(`<span class="subm" title="دقايق اللعب">⏱️ ${mn}د</span>`); }
       if (+e.y) ev.push(`<span>🟨 ${+e.y}</span>`);
       if (+e.r) ev.push(`<span>🟥 ${+e.r}</span>`);
-      if (m.motm === pid) ev.push('<span class="motm-b">⭐ رجل الماتش</span>');
+      if (mvpOf(m) === pid) ev.push('<span class="motm-b">⭐ MVP</span>');
       const p = playerById(pid);
       return `<div class="lp"><span class="nm">${rtChip(ratingOf(m, pid))} ${pName(pid)}${p ? badges(p) : ''}</span><span class="ev">${ev.join('')}</span></div>`;
     }).join('');
   };
   const body = `<div class="det-board">
-      <div class="info-row"><span class="pill">📅 ${fmtDate(m.date)}</span><span class="pill">🏟️ ${pt ? esc(pt.name) : (m.pitchId ? 'ملعب محذوف' : 'من غير ملعب')}</span><span class="pill">🧑‍⚖️ ${ref}</span></div>
+      <div class="info-row"><span class="pill">📅 ${fmtDate(m.date)}</span><span class="pill">🏟️ ${pt ? esc(pt.name) : (m.pitchId ? 'ملعب محذوف' : 'من غير ملعب')}</span><span class="pill">🧑‍⚖️ ${ref}</span>${matchDur(m) ? `<span class="pill">⏱️ ${matchDur(m)} دقيقة</span>` : ''}</div>
       <div class="board"><div class="team">${esc(m.teamA || 'فريق أ')}</div><div class="score">${+m.scoreB || 0} - ${+m.scoreA || 0}</div><div class="team">${esc(m.teamB || 'فريق ب')}</div></div>
     </div>
     <div class="lineups"><div class="card lineup"><h5>${esc(m.teamA || 'فريق أ')}</h5>${side('A')}</div><div class="card lineup"><h5>${esc(m.teamB || 'فريق ب')}</h5>${side('B')}</div></div>
-    ${m.motm ? `<p style="text-align:center;margin:14px 0 0">⭐ رجل الماتش: <b style="color:var(--gold)">${pName(m.motm)}</b></p>` : ''}`;
+    ${mvpOf(m) ? `<p style="text-align:center;margin:14px 0 0">⭐ MVP: <b style="color:var(--gold)">${pName(mvpOf(m))}</b>${m.motm ? '' : ' <span class="meta">(أعلى ريت في الماتش)</span>'}</p>` : ''}
+    ${S.extras.some(x => (x.matchIds || []).includes(m.id)) ? `<p class="meta" style="text-align:center;margin:8px 0 0">📊 أرقام الماتش ده متسجلة مجمّعة مع ماتشات تانية في نفس اليوم (بتظهر في بروفايل كل لاعب)</p>` : ''}`;
   const foot = isAdmin() ? `<button class="btn gold" data-edit-match="${esc(m.id)}">تعديل</button><button class="btn danger" data-del-match="${esc(m.id)}">مسح الماتش</button>` : '';
   const ov = openModal('تفاصيل الماتش', body, foot, { kind: 'match', id });
   if (prevScroll) ov.scrollTop = prevScroll;
 }
 
+function dimBars(s) {
+  if (!s.played) return '<div class="meta">لسه ملعبش</div>';
+  return `<div class="dims">${DIMS.map(([k, l, i]) => {
+    const d = s.dims[k] || {}; const v = d.v;
+    const src = [d.stat != null ? `📊 ${d.stat.toFixed(1)}` : '', d.est != null ? `✍️ ${(+d.est).toFixed(1)}` : ''].filter(Boolean).join(' · ');
+    return `<div class="dim"><div class="dim-h"><span>${i} ${l}</span>${rtChip(v)}</div>
+      <div class="dim-bar"><i class="${v == null ? '' : rtClass(v)}" style="width:${v == null ? 0 : v * 10}%"></i></div>
+      <div class="meta dim-src">${src || 'مفيش بيانات — مش داخلة في الحساب'}</div></div>`;
+  }).join('')}</div>`;
+}
+function extrasList(pid) {
+  const xs = S.extras.filter(x => x.playerId === pid);
+  if (!xs.length) return '';
+  return `<div class="sec"><h4>أرقام مجمّعة لأكتر من ماتش</h4>${xs.map(x => {
+    const bits = [['g', '⚽ أهداف'], ['a', '🎯 مساهمات'], ['sv', '🧤 تصديات'], ['ic', '🛡️ اعتراضات'], ['bn', '💎 بونص'], ['pg', '⚽ج جزاء'], ['pv', '🧤ج صد جزاء'], ['pm', '❌ج جزاء ضايع']]
+      .filter(([k]) => +x[k]).map(([k, l]) => `<span class="pill">${l} ${+x[k]}</span>`).join('') || '<span class="meta">كله صفر</span>';
+    return `<div class="xrow"><div class="meta">📅 ${fmtDate(x.date)}${x.label ? ' · ' + esc(x.label) : ''} · ${(x.matchIds || []).length} ماتش</div><div class="pinfo" style="justify-content:flex-start">${bits}</div></div>`;
+  }).join('')}<p class="meta" style="font-size:12px">الأرقام دي متضافة على إحصائياته، ومش متقسمة على كل ماتش لوحده.</p></div>`;
+}
 function showPlayer(id, keepScroll) {
   const p = playerById(id); if (!p) return;
   const prevScroll = keepScroll ? $('#ov')?.scrollTop : 0;
   const s = statsOf(id), age = ageOf(p.birthDate);
   const tiles = [
-    ['ماتشات', s.played], ['فوز', s.W], ['تعادل', s.D], ['خسارة', s.L], ['نسبة الفوز', s.winPct + '%'], ['أهداف', s.g], ['أسيست', s.a], ['بونص', s.bn], ['إنقاذات', s.sv], ['أجوان جزاء', s.pg], ['جزاء ضايع', s.pm], ['صد جزاء', s.pv],
-    ['أهداف/ماتش', s.gpm.toFixed(2)], ['G+A', s.g + s.a], ['رجل الماتش', s.motm], ['شباك نظيفة', s.cs], ['كروت صفرا', s.y], ['كروت حمرا', s.r], ['ماتشات حكّمها', s.refd], ['متوسط الماتشات', s.played ? s.avgR.toFixed(1) : '—'],
+    ['ماتشات', s.played], ['دقايق', fmtMin(s)], ['فوز', s.W], ['تعادل', s.D], ['خسارة', s.L], ['نسبة الفوز', s.winPct + '%'], ['أهداف', s.g], ['مساهمات', s.a], ['تصديات', s.sv], ['اعتراضات', s.ic], ['بونص', s.bn], ['أجوان جزاء', s.pg], ['جزاء ضايع', s.pm], ['صد جزاء', s.pv],
+    ['أهداف/ماتش', s.gpm.toFixed(2)], ['G+C', s.g + s.a], ['MVP', s.mvp], ['رجل الماتش', s.motm], ['شباك نظيفة', s.cs], ['كروت صفرا', s.y], ['كروت حمرا', s.r], ['ماتشات حكّمها', s.refd], ['متوسط الماتشات', s.played ? s.avgR.toFixed(1) : '—'],
   ];
   const fav = s.favPitch ? pitchById(s.favPitch.id) : null;
   const info = [
@@ -616,6 +737,8 @@ function showPlayer(id, keepScroll) {
     </div>
     <div class="rtbanner">${rtChip(s.played ? s.rating : null, true)}<div><b>الريت</b><span class="meta">${s.played ? `من ${s.played} ماتش · <button class="linkbtn" data-act="rating-info">إزاي بيتحسب؟</button>` : 'لسه ملعبش'}</span></div></div>
     <div class="stiles" style="margin-top:14px">${tiles.map(([l, v]) => `<div class="stile"><b>${esc(v)}</b><span>${l}</span></div>`).join('')}</div>
+    <div class="sec"><h4>تقييم الأداء <span class="meta" style="font-weight:400">— 📊 من الأرقام · ✍️ تقديري</span></h4>${dimBars(s)}</div>
+    ${extrasList(p.id)}
     <div class="sec"><h4>الملعب المفضّل</h4><div>${fav ? `🏟️ ${esc(fav.name)} <span class="meta">(${s.favPitch.n} ماتش)</span>` : (s.favPitch ? 'ملعب محذوف' : '<span class="meta">لسه</span>')}</div></div>
     <div class="sec"><h4>آخر ٥ ماتشات</h4>${formChips(s.form)}${s.lastR.length ? `<div class="form" style="margin-top:6px">${s.lastR.map(v => rtChip(v)).join('')}</div>` : ''}</div>`;
   const foot = isAdmin() ? `<button class="btn gold" data-edit-player="${esc(p.id)}">تعديل</button><button class="btn danger" data-del-player="${esc(p.id)}">مسح اللاعب</button>` : '';
@@ -696,6 +819,9 @@ function playerForm(id) {
     <label class="f">الرجل المفضّلة<select class="in" id="pf-foot"><option value="">—</option>${FEET.map(x => `<option ${p?.foot === x ? 'selected' : ''}>${x}</option>`).join('')}</select></label>
     <label class="check"><input type="checkbox" id="pf-cap" ${f.cap ? 'checked' : ''}> كابتن الشلة 🎖️</label>
   </div></div>
+  <div class="sec"><h4>التقييم التقديري ✍️ <span class="meta" style="font-weight:400">(اختياري — من 1 لـ 10، سيبه فاضي لو مش متأكد)</span></h4>
+    <p class="meta" style="margin:-4px 0 10px">ده رأيك في مستوى اللاعب، ومنفصل عن الأرقام الفعلية. لو فيه رقم فعلي لنفس المهارة، الريت بياخد متوسطهم.</p>
+    <div class="fgrid skills-grid">${DIMS.map(([k, l, i]) => `<label class="f">${i} ${l}<input class="in" type="number" min="1" max="10" step="0.5" inputmode="decimal" data-skill="${k}" value="${p?.skills && Number.isFinite(+p.skills[k]) && p.skills[k] !== null ? +p.skills[k] : ''}"></label>`).join('')}</div></div>
   <div class="sec"><h4>التيشيرت</h4>
     <div class="fgrid">
       <div style="display:flex;flex-direction:column;gap:12px">
@@ -778,6 +904,9 @@ function playerForm(id) {
       pt: PATTERNS.some(x => x[0] === f.pt) ? f.pt : 'solid', club: CLUB[f.club] ? f.club : null,
       fans: f.fans.filter(x => CLUB[x]).slice(0, maxFans()), cap: f.cap, createdAt: p?.createdAt || new Date().toISOString(),
     };
+    const skills = {};
+    for (const inp of $$('[data-skill]', ov)) { const v = parseFloat(inp.value); if (Number.isFinite(v)) skills[inp.dataset.skill] = Math.max(1, Math.min(10, Math.round(v * 2) / 2)); }
+    if (Object.keys(skills).length || (p?.skills && Object.keys(p.skills).length)) row.skills = skills;
     if (await write(() => store.save('players', row), 'اتحفظ ✔')) { closeModal(); if (p) showPlayer(p.id); }
   };
 }
@@ -797,6 +926,7 @@ function matchForm(id) {
   const body = `<div class="fgrid">
       <label class="f">التاريخ *<input class="in" type="date" id="mf-date" value="${esc(m?.date || todayISO())}"></label>
       <label class="f">الملعب<select class="in" id="mf-pitch"><option value="">— من غير ملعب —</option>${S.pitches.map(t => `<option value="${esc(t.id)}" ${m?.pitchId === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></label>
+      <label class="f">مدة الماتش (دقيقة)<input class="in" type="number" min="1" max="300" inputmode="numeric" id="mf-dur" placeholder="مثلاً 40" value="${matchDur(m) || ''}"></label>
       <label class="f">اسم الفريق ١<input class="in" id="mf-ta" maxlength="${LIMITS.team}" value="${esc(m?.teamA || 'فريق أ')}"></label>
       <label class="f">اسم الفريق ٢<input class="in" id="mf-tb" maxlength="${LIMITS.team}" value="${esc(m?.teamB || 'فريق ب')}"></label>
       <div class="full"><div class="scorebox">
@@ -812,7 +942,7 @@ function matchForm(id) {
       <label class="f" id="mf-refn-w">اسم الحكم<input class="in" id="mf-refn" maxlength="${LIMITS.refName}" value="${esc(ref.type === 'ext' ? ref.name : '')}"></label>
     </div>
     <div class="sec"><h4>مين لعب؟</h4>
- ${footballers().length ? '<p class="meta" style="margin:-4px 0 10px">— مالعبش · ١ الفريق الأول · ٢ الفريق التاني<br>جون الجزاء اكتبه في خانة "جون جزاء" بس — بيتحسب في الأهداف لوحده</p><div class="lu" id="mf-lu"></div>' : '<div class="meta">ضيف لاعيبة الأول من تاب اللاعيبة</div>'}
+ ${footballers().length ? '<p class="meta" style="margin:-4px 0 10px">— مالعبش · ١ الفريق الأول · ٢ الفريق التاني<br>جون الجزاء اكتبه في خانة "جون جزاء" بس — بيتحسب في الأهداف لوحده · "دقايق لعب" سيبها فاضية لو لعب الماتش كله</p><div class="lu" id="mf-lu"></div>' : '<div class="meta">ضيف لاعيبة الأول من تاب اللاعيبة</div>'}
       ${Object.keys(orphans).length ? `<p class="meta">+ ${Object.keys(orphans).length} لاعب محذوف هيفضل متسجل في الماتش ده</p>` : ''}
     </div>`;
   const ov = openModal(m ? 'تعديل الماتش' : 'ماتش جديد', body, '<button class="btn gold" data-save>حفظ</button><button class="btn" data-close>إلغاء</button>');
@@ -832,7 +962,7 @@ function matchForm(id) {
   };
   ['#mf-sa', '#mf-sb'].forEach(s => { $(s).oninput = () => { scoreTouched = true; autoScore(); }; });
 
-  const statFields = [['g', 'أهداف'], ['pg', 'جون جزاء'], ['pm', 'جزاء ضايع'], ['a', 'أسيست'], ['bn', 'بونص'], ['sv', 'إنقاذات'], ['pv', 'صد جزاء'], ['y', 'صفرا'], ['r', 'حمرا']];
+  const statFields = [['g', 'أهداف'], ['pg', 'جون جزاء'], ['pm', 'جزاء ضايع'], ['a', 'مساهمات'], ['sv', 'تصديات'], ['pv', 'صد جزاء'], ['ic', 'اعتراضات'], ['bn', 'بونص'], ['y', 'صفرا'], ['r', 'حمرا'], ['min', 'دقايق لعب']];
   const drawLu = () => {
     const box = $('#mf-lu'); if (!box) return;
     box.innerHTML = footballers().map(p => {
@@ -840,7 +970,7 @@ function matchForm(id) {
       return `<div class="lu-row ${t ? 't' + t : ''}" data-pid="${esc(p.id)}">
         <div class="lu-head"><span class="nm">${esc(p.name)}${p.nick ? ` <span class="meta">"${esc(p.nick)}"</span>` : ''}</span>
           <span class="seg"><button type="button" data-t="" class="${!t ? 'on' : ''}">—</button><button type="button" data-t="A" class="${t === 'A' ? 'on' : ''}">١</button><button type="button" data-t="B" class="${t === 'B' ? 'on b' : ''}">٢</button></span></div>
-        ${t ? `<div class="lu-stats">${statFields.map(([k, l]) => `<label>${l}<input type="number" min="0" max="${k === 'r' ? 1 : k === 'y' ? 2 : (k === 'pg' || k === 'pv' || k === 'pm') ? 20 : 50}" inputmode="numeric" data-k="${k}" value="${+e[k] || 0}"></label>`).join('')}
+        ${t ? `<div class="lu-stats">${statFields.map(([k, l]) => (k === 'min' ? `<label>${l}<input type="number" min="0" max="300" inputmode="numeric" data-k="min" placeholder="كامل" value="${e.min != null && e.min !== '' ? +e.min : ''}"></label>` : `<label>${l}<input type="number" min="0" max="${k === 'r' ? 1 : k === 'y' ? 2 : (k === 'pg' || k === 'pv' || k === 'pm') ? 20 : 50}" inputmode="numeric" data-k="${k}" value="${+e[k] || 0}"></label>`)).join('')}
           <label class="motm">⭐ رجل الماتش<input type="radio" name="mf-motm" value="${esc(p.id)}" ${motm === p.id ? 'checked' : ''}></label></div>` : ''}
       </div>`;
     }).join('');
@@ -851,13 +981,15 @@ function matchForm(id) {
     luBox.addEventListener('click', e => {
       const b = e.target.closest('[data-t]'); if (!b) return;
       const pid = b.closest('[data-pid]').dataset.pid, t = b.dataset.t;
-      if (!t) { delete lu[pid]; if (motm === pid) motm = ''; } else lu[pid] = { g: 0, pg: 0, pm: 0, a: 0, bn: 0, sv: 0, pv: 0, y: 0, r: 0, ...(lu[pid] || {}), t };
+      if (!t) { delete lu[pid]; if (motm === pid) motm = ''; } else lu[pid] = { g: 0, pg: 0, pm: 0, a: 0, bn: 0, sv: 0, pv: 0, ic: 0, y: 0, r: 0, ...(lu[pid] || {}), t };
       drawLu(); autoScore();
     });
     luBox.addEventListener('input', e => {
       const inp = e.target; const pid = inp.closest('[data-pid]')?.dataset.pid; if (!pid || !lu[pid]) return;
       if (inp.type === 'radio') { motm = inp.value; return; }
-      const k = inp.dataset.k; lu[pid][k] = clampInt(inp.value, 0, k === 'r' ? 1 : k === 'y' ? 2 : (k === 'pg' || k === 'pv' || k === 'pm') ? 20 : 50);
+      const k = inp.dataset.k;
+      if (k === 'min') { lu[pid].min = inp.value === '' ? null : clampInt(inp.value, 0, 300); return; }
+      lu[pid][k] = clampInt(inp.value, 0, k === 'r' ? 1 : k === 'y' ? 2 : (k === 'pg' || k === 'pv' || k === 'pm') ? 20 : 50);
       if (k === 'g' || k === 'pg') autoScore();
     });
     luBox.addEventListener('change', e => { if (e.target.type === 'radio') motm = e.target.value; });
@@ -873,8 +1005,11 @@ function matchForm(id) {
     if (refObj.type === 'player' && lu[refObj.id]) return toast('الحكم مينفعش يبقى لاعب في نفس الماتش', 'err');
     const lineup = { ...orphans };
     for (const [pid, e] of Object.entries(lu)) {
-      lineup[pid] = { t: e.t === 'B' ? 'B' : 'A', g: clampInt(e.g, 0, 50), a: clampInt(e.a, 0, 50), bn: clampInt(e.bn, 0, 50), sv: clampInt(e.sv, 0, 50), pg: clampInt(e.pg, 0, 20), pv: clampInt(e.pv, 0, 20), pm: clampInt(e.pm, 0, 20), y: clampInt(e.y, 0, 2), r: clampInt(e.r, 0, 1) };
+      lineup[pid] = { t: e.t === 'B' ? 'B' : 'A', g: clampInt(e.g, 0, 50), a: clampInt(e.a, 0, 50), bn: clampInt(e.bn, 0, 50), sv: clampInt(e.sv, 0, 50), ic: clampInt(e.ic, 0, 99), pg: clampInt(e.pg, 0, 20), pv: clampInt(e.pv, 0, 20), pm: clampInt(e.pm, 0, 20), y: clampInt(e.y, 0, 2), r: clampInt(e.r, 0, 1) };
+      if (e.min != null && e.min !== '') lineup[pid].min = clampInt(e.min, 0, 300);
     }
+    const durV = $('#mf-dur').value.trim(), dur = durV === '' ? null : clampInt(durV, 1, 300);
+    if (dur && Object.values(lineup).some(e => e.min != null && e.min > dur)) return toast('دقايق اللاعب مينفعش تبقى أكتر من مدة الماتش', 'err');
     const pitchId = $('#mf-pitch').value;
     const row = {
       id: m?.id || uid(), date, pitchId: pitchById(pitchId) ? pitchId : null,
@@ -883,7 +1018,115 @@ function matchForm(id) {
       ref: refObj, lineup, motm: motm && lu[motm] ? motm : (m?.motm && orphans[m.motm] ? m.motm : null),
       createdAt: m?.createdAt || new Date().toISOString(),
     };
+    if (dur || m?.duration) row.duration = dur;
     if (await write(() => store.save('matches', row), 'اتحفظ ✔')) { closeModal(); S.tab = 'matches'; render(); showMatch(row.id); }
+  };
+}
+
+// ===================== One-time import: 2 matches at Kamin El-Safny =====================
+// Fixed ids make it safe to run twice (upserts, no duplicates). Names are mapped to existing
+// players by the admin before anything is written.
+const KAMIN = {
+  pitchId: '6b1f0c3e-2d7a-4c1e-9a51-0c4b7e2a9d01',
+  m1: '6b1f0c3e-2d7a-4c1e-9a51-0c4b7e2a9d11', m2: '6b1f0c3e-2d7a-4c1e-9a51-0c4b7e2a9d12',
+  pitchName: 'كامين الصفني',
+  label: 'ماتشين ملعب كامين الصفني',
+  // key, display name, aggregate stats for both matches (a = contributions), estimate skills from notes
+  people: [
+    ['anwar', 'أنور', { g: 1, a: 2, sv: 0, ic: 11 }, {}],
+    ['mhassan', 'محمد حسن', { g: 2, a: 2, sv: 7, ic: 5 }, { play: 9.5 }],
+    ['abdallah', 'عبدالله', { g: 0, a: 2, sv: 8, ic: 3 }, { gk: 9 }],
+    ['mostafa', 'مصطفى', { g: 5, a: 0, sv: 0, ic: 8 }, { work: 8.5 }],
+    ['atef', 'عاطف', { g: 2, a: 2, sv: 0, ic: 0 }, { waste: 3, finish: 4.5 }],
+    ['somali', 'صومالي', { g: 3, a: 3, sv: 0, ic: 2 }, { drib: 9.5, work: 9 }],
+    ['amin', 'آمين (محمد أمين)', { g: 0, a: 0, sv: 0, ic: 4 }, { work: 3, play: 4, impact: 4 }],
+    ['ahamdy', 'أحمد حمدي', { g: 0, a: 0, sv: 0, ic: 2 }, {}],
+    ['hany', 'هاني', { g: 0, a: 1, sv: 5, ic: 5 }, { work: 3, impact: 4 }],
+    ['hgamal', 'حسن جمال', { g: 1, a: 1, sv: 0, ic: 4 }, { impact: 4 }],
+    ['madani', 'مدني', null, { work: 5 }],
+  ],
+  // [team, key, minutes or null = whole match]
+  m1Lineup: [['A', 'anwar'], ['A', 'mhassan'], ['A', 'somali'], ['A', 'atef'], ['A', 'abdallah'],
+    ['B', 'mostafa'], ['B', 'amin'], ['B', 'hany', 35], ['B', 'ahamdy', 5], ['B', 'hgamal'], ['B', 'madani']],
+  m2Lineup: [['A', 'mostafa'], ['A', 'abdallah'], ['A', 'somali'], ['A', 'hgamal'], ['A', 'madani'],
+    ['B', 'anwar'], ['B', 'mhassan'], ['B', 'atef'], ['B', 'amin'], ['B', 'hany']],
+};
+const kaminDone = () => S.matches.some(m => m.id === KAMIN.m1) && S.matches.some(m => m.id === KAMIN.m2);
+const normAr = t => String(t || '').replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').replace(/[\u064B-\u0652]/g, '').replace(/\s+/g, ' ').trim();
+function guessPlayer(key, label) {
+  const keys = { amin: ['امين', 'محمد امين'], somali: ['صومالي', 'الصومالي'], madani: ['مدني'] }[key] || [normAr(label)];
+  const fb = footballers();
+  const eq = fb.filter(p => keys.some(k => normAr(p.name) === k || normAr(p.nick) === k));
+  if (eq.length === 1) return eq[0].id;
+  const part = fb.filter(p => keys.some(k => normAr(p.name).split(' ').includes(k) || normAr(p.nick).split(' ').includes(k) || (k.includes(' ') && normAr(p.name).includes(k))));
+  return part.length === 1 ? part[0].id : '';
+}
+function kaminImport() {
+  if (!isAdmin()) return toast(DENIED, 'err');
+  const fb = footballers();
+  const opts = sel => `<option value="">— اختار —</option><option value="new" ${sel === 'new' ? 'selected' : ''}>➕ لاعب جديد بالاسم ده</option>` + fb.map(p => `<option value="${esc(p.id)}" ${sel === p.id ? 'selected' : ''}>${esc(p.name)}${p.nick ? ` "${esc(p.nick)}"` : ''}</option>`).join('');
+  const rows = KAMIN.people.map(([k, label]) => { const g = guessPlayer(k, label); return `<label class="f">${esc(label)}${k === 'abdallah' ? ' <small>(إنت)</small>' : ''}<select class="in" data-imp="${k}">${opts(g || '')}</select></label>`; }).join('');
+  const pitch = S.pitches.find(t => normAr(t.name).includes(normAr(KAMIN.pitchName)));
+  const body = `<p>ده هيضيف الماتشين اللي اتلعبوا في <b>ملعب كامين الصفني</b> وأرقام اللاعيبة (مجمّعة للماتشين) والتقييم التقديري من ملاحظات الأداء. <b>مش هيمسح أو يغيّر أي ماتش قديم</b>، ولو دوست مرتين مش هيتكرر.</p>
+    <div class="fgrid"><label class="f">تاريخ الماتشين *<input class="in" type="date" id="imp-date" max="${todayISO()}" value="${todayISO()}"></label>
+    <div class="f"><span>الملعب</span><div class="meta" style="padding:10px 0">${pitch ? '🏟️ ' + esc(pitch.name) + ' (موجود)' : '🏟️ هيتضاف ملعب جديد: كامين الصفني'}</div></div></div>
+    <h4 class="msec">مين مين في الأبلكيشن؟</h4><p class="meta" style="margin-top:-2px">اتأكد إن كل اسم متوصّل باللاعب الصح. اللي مش موجود اختار له "لاعب جديد".</p>
+    <div class="fgrid">${rows}</div>
+    <div class="card" style="padding:12px;margin-top:12px;font-size:14px;line-height:1.9">
+      <b>الماتش الأول</b> — 40 دقيقة — <b>7-2</b><br>الكسبان: أنور، محمد حسن، صومالي، عاطف، عبدالله<br>الخسران: مصطفى، آمين، هاني (35 د)، أحمد حمدي (بديل 5 د مكان هاني)، حسن جمال، مدني<br>
+      <b>الماتش التاني</b> — 20 دقيقة — <b>4-1</b><br>الكسبان: مصطفى، عبدالله، صومالي، حسن جمال، مدني<br>الخسران: أنور، محمد حسن، عاطف، آمين، هاني</div>`;
+  const ov = openModal('📥 ماتشين كامين الصفني', body, '<button class="btn gold" data-save>ضيف الماتشين</button><button class="btn ghost" data-close>إلغاء</button>');
+  $('[data-save]', ov).onclick = async () => {
+    const date = $('#imp-date').value;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return toast('اختار تاريخ الماتشين', 'err');
+    const map = {};
+    for (const sel of $$('[data-imp]', ov)) map[sel.dataset.imp] = sel.value;
+    const missing = KAMIN.people.filter(([k]) => !map[k]).map(x => x[1]);
+    if (missing.length) return toast('اختار لاعب لـ: ' + missing.join('، '), 'err');
+    const chosen = Object.values(map).filter(v => v !== 'new');
+    if (new Set(chosen).size !== chosen.length) return toast('فيه لاعب متوصّل باسمين — راجع الاختيارات', 'err');
+    const btn = $('[data-save]', ov); btn.disabled = true;
+    const now = Date.now(), iso = n => new Date(now + n).toISOString();
+    const idFor = {};
+    try {
+      // 1) players that don't exist yet (deterministic ids so a re-run never duplicates)
+      let n = 0;
+      for (const [k, label] of KAMIN.people) {
+        if (map[k] !== 'new') { idFor[k] = map[k]; continue; }
+        const id = `6b1f0c3e-2d7a-4c1e-9a51-0c4b7e2a9e${String(++n).padStart(2, '0')}`;
+        idFor[k] = id;
+        if (!playerById(id)) await store.save('players', { id, name: label.replace(/\s*\(.*\)$/, ''), nick: null, num: null, birthDate: null, pos1: 'MID', pos2: null, foot: null, photo: null, c1: '#1e88e5', c2: '#ffffff', pt: 'solid', club: null, fans: [], cap: false, createdAt: iso(n) });
+      }
+      // 2) pitch
+      const pitchId = pitch ? pitch.id : KAMIN.pitchId;
+      if (!pitch) await store.save('pitches', { id: KAMIN.pitchId, name: KAMIN.pitchName, area: null, type: 'خماسي', createdAt: iso(20) });
+      // 3) the two matches (no per-match numbers: the totals go to player_extras below)
+      const lineupOf = list => Object.fromEntries(list.map(([t, k, min]) => [idFor[k], { t, g: 0, a: 0, bn: 0, sv: 0, ic: 0, pg: 0, pv: 0, pm: 0, y: 0, r: 0, ...(min != null ? { min } : {}) }]));
+      await store.save('matches', { id: KAMIN.m1, date, pitchId, teamA: 'فريق أ', teamB: 'فريق ب', scoreA: 7, scoreB: 2, ref: { type: 'none' }, lineup: lineupOf(KAMIN.m1Lineup), motm: null, duration: 40, createdAt: iso(30) });
+      await store.save('matches', { id: KAMIN.m2, date, pitchId, teamA: 'فريق أ', teamB: 'فريق ب', scoreA: 4, scoreB: 1, ref: { type: 'none' }, lineup: lineupOf(KAMIN.m2Lineup), motm: null, duration: 20, createdAt: iso(31) });
+      // 4) aggregate numbers for both matches (added on top of everything else)
+      let xi = 0;
+      for (const [k, , st] of KAMIN.people) {
+        xi++;
+        if (!st) continue;
+        await store.save('player_extras', { id: `6b1f0c3e-2d7a-4c1e-9a51-0c4b7e2a9f${String(xi).padStart(2, '0')}`, playerId: idFor[k], date, label: KAMIN.label, matchIds: [KAMIN.m1, KAMIN.m2],
+          g: st.g, a: st.a, bn: 0, sv: st.sv, ic: st.ic, pg: 0, pv: 0, pm: 0, y: 0, r: 0, createdAt: iso(40 + xi) });
+      }
+      // 5) estimate skills from the performance notes — only fills skills the admin hasn't set
+      for (const [k, , , est] of KAMIN.people) {
+        if (!Object.keys(est).length) continue;
+        const cur = playerById(idFor[k]) || (await store.load()).players.find(p => p.id === idFor[k]);
+        if (!cur) continue;
+        const skills = { ...est, ...(cur.skills && typeof cur.skills === 'object' ? cur.skills : {}) };
+        await store.save('players', { ...cur, skills });
+      }
+      toast('اتضاف الماتشين ✅');
+      closeModal(); await reload(); S.tab = 'matches'; render();
+    } catch (e) {
+      console.error(e); btn.disabled = false;
+      const m = String(e?.message || '');
+      toast(/player_extras|duration|skills|schema cache|column/i.test(m) ? 'لازم تشغّل ملف update-2026-12.sql في Supabase الأول' : errMsg(e), 'err');
+    }
   };
 }
 
@@ -902,6 +1145,7 @@ document.addEventListener('click', e => {
   if (act === 'signout') return store.signOut();
   if (act === 'members') return showMembers();
   if (act === 'rating-info') return showRatingInfo();
+  if (act === 'kamin-import') return kaminImport();
   if (act === 'install') return installApp();
   if (act === 'demo-role') return store.setRole(isAdmin() ? 'viewer' : 'admin');
   let el;

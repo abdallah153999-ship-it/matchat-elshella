@@ -83,7 +83,7 @@ input,select,textarea{font-size:16px}
 .empty .big{font-size:44px;display:block;margin-bottom:6px}
 
 /* Leaders */
-.leaders{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:16px}
+.leaders{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:16px}
 .leader{padding:12px;text-align:center;cursor:pointer}
 .leader .lbl{font-size:13px;color:var(--muted);font-weight:700}
 .leader .nm{font-weight:800;margin:4px 0 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -438,3 +438,18 @@ table.tbl.rtinfo{min-width:0;width:100%;margin:10px 0}
 .rtinfo td.num{text-align:left;font-weight:800}
 .bar h2 .btn{vertical-align:middle;margin-inline-start:6px;font-family:inherit}
 .lp .nm .rt{margin-inline-end:4px}
+
+/* ---------- Performance dimensions & aggregate stats ---------- */
+.dims{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+.dim{background:var(--glass);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+.dim-h{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;font-weight:700}
+.dim-bar{height:6px;border-radius:3px;background:rgba(255,255,255,.1);margin:8px 0 6px;overflow:hidden}
+.dim-bar i{display:block;height:100%;border-radius:3px;background:var(--muted)}
+.dim-bar i.r-elite{background:#1565c0}.dim-bar i.r-good{background:#2e7d32}.dim-bar i.r-ok{background:#c79100}.dim-bar i.r-bad{background:#c62828}
+.dim-src{font-size:11px}
+.dimlist{margin:4px 0 8px;padding-inline-start:18px;line-height:1.9}
+.xrow{padding:8px 0;border-bottom:1px solid var(--line)}
+.xrow .pill{font-size:12px;padding:3px 10px}
+.lp .ev .subm{color:var(--muted)}
+.skills-grid .f{font-size:13px}
+@media (max-width:560px){.dims{grid-template-columns:1fr}}
